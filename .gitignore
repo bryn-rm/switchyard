@@ -1,0 +1,9 @@
+/bin/
+/gateway
+*.test
+coverage.out
+.env
+.env.*
+!.env.example
+
+/Switchyard-Build-Plan.md

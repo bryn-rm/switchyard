@@ -3,12 +3,17 @@
 import json
 import os
 from pathlib import Path
-import selectors
+import queue
 import subprocess
+import threading
+import time
 import unittest
 
 import httpx
 import openai
+
+
+API_KEY = "test-only-key-" + "0" * 32
 
 
 class ChatCompatibility(unittest.TestCase):
@@ -17,24 +22,36 @@ class ChatCompatibility(unittest.TestCase):
         binary = Path(__file__).resolve().parents[2] / "bin" / "gateway"
         cls.server = subprocess.Popen(
             [binary],
-            env={**os.environ, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info"},
+            env={**os.environ, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info", "SWITCHYARD_API_KEY": API_KEY},
             stderr=subprocess.PIPE,
             text=True,
         )
         cls.addClassCleanup(cls.stop_server)
-        with selectors.DefaultSelector() as selector:
-            selector.register(cls.server.stderr, selectors.EVENT_READ)
-            if not selector.select(timeout=5):
-                raise RuntimeError("gateway startup timed out")
-        address = json.loads(cls.server.stderr.readline())["addr"]
+        # Keep reading so that request logs cannot fill the pipe.
+        cls.logs = queue.Queue()
+        threading.Thread(target=cls.read_logs, daemon=True).start()
+        cls.base_url = f"http://{cls.wait_for_log('gateway listening')['addr']}/v1"
         cls.client = openai.OpenAI(
-            base_url=f"http://{address}/v1",
-            api_key="unused",
+            base_url=cls.base_url,
+            api_key=API_KEY,
             max_retries=0,
             timeout=5,
             http_client=httpx.Client(trust_env=False),
         )
         cls.addClassCleanup(cls.client.close)
+
+    @classmethod
+    def read_logs(cls):
+        for line in cls.server.stderr:
+            cls.logs.put(json.loads(line))
+
+    @classmethod
+    def wait_for_log(cls, message, **fields):
+        deadline = time.monotonic() + 5
+        while True:
+            line = cls.logs.get(timeout=max(0, deadline - time.monotonic()))
+            if line["msg"] == message and fields.items() <= line.items():
+                return line
 
     @classmethod
     def stop_server(cls):
@@ -45,8 +62,6 @@ class ChatCompatibility(unittest.TestCase):
             cls.server.kill()
             cls.server.wait()
             raise
-        finally:
-            cls.server.stderr.close()
 
     def test_completion(self):
         create = self.client.chat.completions.create
@@ -70,6 +85,28 @@ class ChatCompatibility(unittest.TestCase):
         self.assertEqual(short.choices[0].finish_reason, "length")
         self.assertEqual(short.choices[0].message.content, "Mock")
         self.assertNotEqual(short._request_id, result._request_id)
+        attempt = self.wait_for_log("attempt completed", request_id=short._request_id)
+        self.assertEqual(attempt["model"], "mock/chat")
+        self.wait_for_log("request", request_id=short._request_id, status=200)
+
+    def test_history(self):
+        create = self.client.chat.completions.create
+        user = {"role": "user", "content": "hello"}
+        reply = create(model="mock/chat", messages=[user]).choices[0].message
+        for previous in [reply, reply.model_dump(), reply.model_dump(exclude_none=True)]:
+            with self.subTest(previous=previous):
+                result = create(model="mock/chat", messages=[user, previous, user])
+                self.assertEqual(result.usage.prompt_tokens, 4)
+
+    def test_models(self):
+        models = {model.id: model.owned_by for model in self.client.models.list()}
+        self.assertEqual(models["mock/chat"], "mock")
+        self.assertEqual(models["switchyard/auto"], "mock")
+
+    def test_authentication(self):
+        with self.assertRaises(openai.AuthenticationError) as caught:
+            self.client.with_options(api_key="wrong").models.list()
+        self.assertEqual(caught.exception.code, "invalid_api_key")
 
     def test_errors(self):
         for model, options, exception, code in [
@@ -78,6 +115,11 @@ class ChatCompatibility(unittest.TestCase):
             ("mock/chat", {"max_tokens": 1025}, openai.BadRequestError, "invalid_request"),
             ("mock/chat", {"stream": True}, openai.BadRequestError, "unsupported_feature"),
             ("mock/error", {}, openai.InternalServerError, "provider_unavailable"),
+            ("mock/timeout", {}, openai.InternalServerError, "timeout"),
+            ("mock/malformed", {}, openai.InternalServerError, "upstream_error"),
+            ("mock/unauthorized", {}, openai.InternalServerError, "upstream_error"),
+            ("mock/rejected", {}, openai.BadRequestError, "provider_rejected_request"),
+            ("mock/rate-limit", {}, openai.RateLimitError, "rate_limit_exceeded"),
         ]:
             with self.subTest(model=model, options=options):
                 with self.assertRaises(exception) as caught:
@@ -86,6 +128,8 @@ class ChatCompatibility(unittest.TestCase):
                     )
                 self.assertEqual(caught.exception.code, code)
                 self.assertTrue(caught.exception.request_id)
+                if model == "mock/rate-limit":
+                    self.assertEqual(caught.exception.response.headers["retry-after"], "2")
 
 
 if __name__ == "__main__":

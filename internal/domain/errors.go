@@ -1,31 +1,43 @@
 package domain
 
-import "errors"
+import "time"
 
-// Only these fixed descriptions are suitable for client responses.
-var (
-	ErrModelRequired = errors.New("model is required")
-	ErrModelNotFound = errors.New("model not found")
-	ErrMessages      = errors.New("expected non-empty messages with valid roles and content")
-	ErrTools         = errors.New("each tool requires a name")
-	ErrTemperature   = errors.New("temperature must be between 0 and 2")
-	ErrMaxTokens     = errors.New("output token limit must be positive and within model limits")
-	ErrContextLength = errors.New("request exceeds the model context window")
-	ErrUnsupported   = errors.New("requested feature is not supported")
+// RequestError is a rejection the client can correct. Its text is fixed and
+// suitable for client responses.
+type RequestError string
+
+func (e RequestError) Error() string { return string(e) }
+
+const (
+	ErrModelRequired RequestError = "model is required"
+	ErrModelNotFound RequestError = "model not found"
+	ErrMessages      RequestError = "expected non-empty messages with valid roles and content"
+	ErrTools         RequestError = "each tool requires a name"
+	ErrTemperature   RequestError = "temperature must be between 0 and 2"
+	ErrMaxTokens     RequestError = "output token limit must be positive and within model limits"
+	ErrContextLength RequestError = "request exceeds the model context window"
+	ErrUnsupported   RequestError = "requested feature is not supported"
 )
 
 type ErrorKind string
 
 const (
-	RateLimited     ErrorKind = "rate_limit"
-	Unavailable     ErrorKind = "unavailable"
-	Timeout         ErrorKind = "timeout"
+	RateLimited ErrorKind = "rate_limit"
+	Unavailable ErrorKind = "unavailable"
+	Timeout     ErrorKind = "timeout"
+	// AuthFailed means the provider rejected the gateway's credentials.
+	AuthFailed ErrorKind = "authentication"
+	// Rejected means the provider considered the request itself invalid.
+	Rejected ErrorKind = "rejected"
+	// UpstreamFailure covers malformed results and unclassified failures.
 	UpstreamFailure ErrorKind = "upstream_error"
 )
 
+// ProviderError carries no upstream message, which could contain request data.
 type ProviderError struct {
 	Kind       ErrorKind
 	Retryable  bool
+	RetryAfter time.Duration // Zero when the provider gave no delay.
 	UpstreamID string
 }
 

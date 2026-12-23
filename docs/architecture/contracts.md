@@ -2,7 +2,7 @@
 
 These requirements cover the [current and planned request paths](README.md).
 Phase 1 implements one non-streaming text completion per request, with a
-five-second execution deadline. The registry resolves an exact ID or static
+configurable execution deadline that starts once the body is read. The registry resolves an exact ID or static
 alias once. The mock supports no tools or streaming. The types for those
 features describe the boundary for later phases. Retry, admission and
 settlement rules below apply once those capabilities are introduced.
@@ -20,12 +20,13 @@ An upstream request ID, when supplied, is separate from both gateway IDs.
 | Value | Information to preserve | Validation or invariant |
 | --- | --- | --- |
 | Request | Requested model, ordered messages, generation options, stream intent and tool definitions | Require a model and messages. Preserve the distinction between omitted options and explicit zero values. |
-| Message and content | Role, ordered typed content blocks, tool calls and tool result references | Reject malformed role/content combinations. Preserve block order and tool call IDs. |
+| Message and content | Role, ordered typed content blocks, tool calls and tool result references | Reject malformed role/content combinations. Preserve block order and tool call IDs. Assistant and tool text may be empty. |
+| Provider data | Opaque provider state for one assistant message, with the provider that produced it | Return it only to that provider. Never log or interpret it outside the adapter. |
 | Tool definition and call | Name, argument schema, call ID and arguments | Assemble fragments by call identity. The gateway transports calls and results without executing tools. |
 | Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools, structured output and deployment policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. |
 | Response | Actual model, ordered choices, assistant content, tool calls, finish reasons and usage | Preserve the selected model even when the request used an alias. |
 | Finish reason | Normal stop, length limit, tool calls, filtering or unknown outcome | An unknown upstream reason must never become a normal stop by default. |
-| Usage | Input, output and total tokens when available, plus whether counts are reported, estimated or unknown | Reject negative counts. Missing usage cannot establish zero cost. |
+| Usage | Input, output and total tokens when available, cached input portions, plus whether counts are reported, estimated or unknown | Reject negative counts. Input includes cached tokens. Missing usage cannot establish zero cost. |
 | Stream event | Ordered content or tool deltas, choice and call identifiers, usage, completion or error | Preserve order within each choice. Emit one terminal outcome and no further events. |
 | Provider error | Stable category, safe description, retry information and optional upstream correlation ID | Keep credentials, raw responses and provider-specific error types out of public errors. |
 
@@ -39,7 +40,16 @@ The [provider operations](../../internal/providers/provider.go) are identity (`I
 lookup (`Capabilities`), one completion (`Complete`) and one event stream
 (`Stream`). Completion and streaming receive a context and a canonical
 request resolved to one upstream model. Each call represents at most one
-upstream attempt. Return a canonical result or a classified error.
+upstream attempt. Return a canonical result or a classified error: a request
+error, a provider error or the context's error. Execution replaces anything
+else with a generic upstream failure and logs only its Go type, since raw
+client errors can contain URLs, keys or prompts. Every adapter must pass the
+[contract suite](../../internal/providers/providertest/providertest.go) with offline fixtures.
+
+Provider errors distinguish rate limits, unavailability, timeouts, rejected
+credentials, rejected requests and other upstream failures. Clients see
+rejected gateway credentials as a generic upstream failure. The attempt log
+records the real category.
 
 Execution owns cancellation and closes an opened stream on every exit path.
 Adapters must stop upstream work on cancellation, bound buffering and surface

@@ -1,0 +1,166 @@
+// Package providertest holds the contract tests that every provider adapter
+// must pass. Adapters supply offline fixtures for each scenario.
+package providertest
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bryn-rm/switchyard/internal/domain"
+	"github.com/bryn-rm/switchyard/internal/providers"
+)
+
+// Scenario names the upstream behavior a fixture must reproduce.
+type Scenario string
+
+const (
+	Success      Scenario = "success"      // Answers with text and stops normally.
+	Truncated    Scenario = "truncated"    // Reaches the output limit (one token requested).
+	RateLimited  Scenario = "rate limited" // Asks the caller to wait for RetryAfter.
+	Unavailable  Scenario = "unavailable"
+	Timeout      Scenario = "timeout" // The upstream itself reports a timeout.
+	Malformed    Scenario = "malformed"
+	Unauthorized Scenario = "unauthorized"
+	Rejected     Scenario = "rejected"
+	Hang         Scenario = "hang" // Never answers.
+)
+
+// RetryAfter is the delay a RateLimited fixture must report.
+const RetryAfter = 2 * time.Second
+
+// Fixture returns a provider reproducing the scenario and the upstream model
+// ID to call. Register cleanup with t.
+type Fixture func(t *testing.T, s Scenario) (providers.Provider, string)
+
+// Run checks the non-streaming provider contract.
+func Run(t *testing.T, fixture Fixture) {
+	t.Run("identity", func(t *testing.T) {
+		p, model := fixture(t, Success)
+		if p.ID() == "" || strings.Contains(p.ID(), "/") {
+			t.Errorf("invalid provider ID %q", p.ID())
+		}
+		if caps, err := p.Capabilities(model); err != nil || !caps.Text || caps.ContextWindow < 1 || caps.MaxOutputTokens < 1 {
+			t.Errorf("capabilities: %+v, %v", caps, err)
+		}
+		if _, err := p.Capabilities("no-such-model"); !errors.Is(err, domain.ErrModelNotFound) {
+			t.Errorf("unknown model: %v", err)
+		}
+	})
+
+	for scenario, finish := range map[Scenario]domain.FinishReason{Success: domain.Stop, Truncated: domain.Length} {
+		t.Run(string(scenario), func(t *testing.T) {
+			p, model := fixture(t, scenario)
+			req := request(t, p, model)
+			if scenario == Truncated {
+				one := 1
+				req.MaxTokens = &one
+			}
+			resp, err := p.Complete(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Model != req.Model.ID {
+				t.Errorf("model %q, want the resolved ID %q", resp.Model, req.Model.ID)
+			}
+			if len(resp.Choices) != 1 || resp.Choices[0].Message.Role != domain.Assistant || resp.Choices[0].FinishReason != finish {
+				t.Errorf("choices: %+v", resp.Choices)
+			}
+			if resp.Usage.Validate() != nil || resp.Usage.Source == domain.UsageUnknown {
+				t.Errorf("usage: %+v", resp.Usage)
+			}
+			if d := resp.Choices[0].Message.ProviderData; d != nil && d.Provider != p.ID() {
+				t.Errorf("provider data labelled %q", d.Provider)
+			}
+		})
+	}
+
+	for scenario, want := range map[Scenario]domain.ProviderError{
+		RateLimited:  {Kind: domain.RateLimited, Retryable: true, RetryAfter: RetryAfter},
+		Unavailable:  {Kind: domain.Unavailable, Retryable: true},
+		Timeout:      {Kind: domain.Timeout, Retryable: true},
+		Malformed:    {Kind: domain.UpstreamFailure},
+		Unauthorized: {Kind: domain.AuthFailed},
+		Rejected:     {Kind: domain.Rejected},
+	} {
+		t.Run(string(scenario), func(t *testing.T) {
+			p, model := fixture(t, scenario)
+			resp, err := p.Complete(t.Context(), request(t, p, model))
+			var got *domain.ProviderError
+			if resp != nil || !errors.As(err, &got) {
+				t.Fatalf("got %+v, %v", resp, err)
+			}
+			if got.Kind != want.Kind || got.Retryable != want.Retryable || got.RetryAfter != want.RetryAfter {
+				t.Errorf("got %+v, want %+v", *got, want)
+			}
+		})
+	}
+
+	t.Run("unsupported features", func(t *testing.T) {
+		p, model := fixture(t, Success)
+		req := request(t, p, model)
+		if !req.Model.Capabilities.Streaming {
+			if s, err := p.Stream(t.Context(), req); s != nil || !errors.Is(err, domain.ErrUnsupported) {
+				t.Errorf("stream: %v, %v", s, err)
+			}
+		}
+		if !req.Model.Capabilities.Tools {
+			req.Tools = []domain.ToolDefinition{{Name: "lookup"}}
+			if _, err := p.Complete(t.Context(), req); !errors.Is(err, domain.ErrUnsupported) {
+				t.Errorf("tools: %v", err)
+			}
+		}
+	})
+
+	for name, tc := range map[string]struct {
+		start func(context.Context) (context.Context, context.CancelFunc)
+		want  error
+	}{
+		"already cancelled": {func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			return ctx, cancel
+		}, context.Canceled},
+		"cancelled in flight": {func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return ctx, cancel
+		}, context.Canceled},
+		"deadline": {func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, 20*time.Millisecond)
+		}, context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, model := fixture(t, Hang)
+			req := request(t, p, model)
+			ctx, cancel := tc.start(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := p.Complete(ctx, req); done <- err }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Errorf("got %v, want %v", err, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("provider ignored its context")
+			}
+		})
+	}
+}
+
+func request(t *testing.T, p providers.Provider, model string) domain.Request {
+	t.Helper()
+	caps, err := p.Capabilities(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := p.ID() + "/" + model
+	return domain.Request{
+		RequestID: "request", AttemptID: "attempt", RequestedModel: id,
+		Model:    domain.Model{ID: id, Provider: p.ID(), Upstream: model, Capabilities: caps},
+		Messages: []domain.Message{{Role: domain.User, Content: []domain.ContentBlock{{Type: "text", Text: "Hello"}}}},
+	}
+}

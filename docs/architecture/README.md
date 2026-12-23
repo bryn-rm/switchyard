@@ -21,17 +21,21 @@ the gateway and run Go tests with both services stopped.
 
 ### Phase 1 request path
 
-`POST /v1/chat/completions` passes through the [HTTP translator](../../internal/api/chat.go),
-[model registry](../../internal/registry/registry.go) and one
-[mock provider](../../internal/providers/mock/mock.go) attempt. The
+`POST /v1/chat/completions` passes through [authentication and request logging](../../internal/api/server.go),
+the [HTTP translator](../../internal/api/chat.go) and
+[execution](../../internal/execution/execution.go). Execution resolves the model in the
+[registry](../../internal/registry/registry.go) and makes one
+[mock provider](../../internal/providers/mock/mock.go) attempt. `GET /v1/models` lists the registry. The
 [domain](../../internal/domain/chat.go) has no transport dependencies.
 The gateway assigns request and attempt IDs separately, preserves the
-requested model and reports the resolved model. No credentials or external
+requested model and reports the resolved model. It logs one line per request
+and one per attempt, joined by request ID. An optional static key protects
+`/v1` and is mandatory off loopback. No provider credentials or external
 services are involved. See the [supported request subset](../../README.md#try-a-chat-completion).
 
 ## Target architecture
 
-The following diagram shows the eventual request path. Authentication,
+The following diagram shows the eventual request path. Project authentication,
 distributed admission, dynamic routing, accounting, streaming and the
 management API are future work.
 
@@ -80,7 +84,8 @@ the authenticated project.
 1. **1A** defines canonical values and validation with table-driven tests.
 2. **1B** introduces the provider contract and deterministic mock with
    offline tests of cancellation, unsupported capabilities, failures and usage.
-3. **1C** exposes chat completions through the mock.
+   Every adapter must pass the same [contract suite](../../internal/providers/providertest/providertest.go).
+3. **1C** exposes chat completions and the model list through the mock.
 4. **1D** verifies the supported HTTP surface with [OpenAI SDK compatibility tests](../../tests/compat/test_chat.py).
 
 OpenAI, Anthropic, Gemini and optional Ollama follow in Phase 2. An absent
@@ -97,6 +102,7 @@ is the reference for which features have shipped.
 | [0002 · Canonical inference contract](../adr/0002-canonical-inference.md) | HTTP and provider translations evolve independently |
 | [0003 · State ownership](../adr/0003-state-ownership.md) | Durable liabilities survive loss of admission state |
 | [0004 · Routing and fallback](../adr/0004-routing-and-fallback.md) | Every attempt must satisfy project policy and respect committed output |
+| [0005 · Opaque provider state](../adr/0005-opaque-provider-state.md) | Clients return provider reasoning unchanged through an API extension |
 
 When a decision changes, add a numbered record with context, decision,
 alternatives and consequences. Link the superseding record from the old one

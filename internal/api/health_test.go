@@ -7,7 +7,7 @@ import (
 
 func TestHealth(t *testing.T) {
 	var ready bool
-	handler := NewHandler(func() bool { return ready }, nil)
+	handler := NewHandler(Options{Ready: func() bool { return ready }})
 	for _, tc := range []struct {
 		method, path string
 		ready        bool

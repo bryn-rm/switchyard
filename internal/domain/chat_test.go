@@ -14,6 +14,23 @@ func TestRequestValidation(t *testing.T) {
 		{"no messages", func(r *Request) { r.Messages = nil }, ErrMessages},
 		{"role", func(r *Request) { r.Messages[0].Role = "root" }, ErrMessages},
 		{"blank", func(r *Request) { r.Messages[0].Content[0].Text = " " }, ErrMessages},
+		{"blank block beside text", func(r *Request) {
+			r.Messages[0].Content = append(r.Messages[0].Content, ContentBlock{Type: "text", Text: "\n"})
+		}, nil},
+		{"empty assistant", func(r *Request) {
+			r.Messages = append(r.Messages, Message{Role: Assistant, Content: []ContentBlock{{Type: "text"}}})
+		}, nil},
+		{"empty tool result", func(r *Request) {
+			r.Messages = append(r.Messages, Message{Role: Tool, ToolCallID: "a", Content: []ContentBlock{{Type: "text"}}})
+		}, nil},
+		{"assistant without content", func(r *Request) { r.Messages[0] = Message{Role: Assistant} }, ErrMessages},
+		{"provider data", func(r *Request) {
+			r.Messages[0].Role, r.Messages[0].ProviderData = Assistant, &ProviderData{"p", []byte(`{}`)}
+		}, nil},
+		{"provider data from user", func(r *Request) { r.Messages[0].ProviderData = &ProviderData{"p", []byte(`{}`)} }, ErrMessages},
+		{"invalid provider data", func(r *Request) {
+			r.Messages[0].Role, r.Messages[0].ProviderData = Assistant, &ProviderData{Provider: "p"}
+		}, ErrMessages},
 		{"image", func(r *Request) { r.Messages[0].Content[0].Type = "image" }, ErrUnsupported},
 		{"tool without id", func(r *Request) { r.Messages[0].Role = Tool }, ErrMessages},
 		{"user call", func(r *Request) { r.Messages[0].ToolCalls = []ToolCall{{ID: "a", Name: "tool"}} }, ErrMessages},
@@ -35,7 +52,7 @@ func TestRequestValidation(t *testing.T) {
 }
 
 func TestUsage(t *testing.T) {
-	for _, u := range []Usage{{Input: -1}, {Output: -1}, {Total: -1}} {
+	for _, u := range []Usage{{Input: -1}, {Output: -1}, {Total: -1}, {CacheRead: -1}, {CacheWrite: -1}, {Input: 5, CacheRead: 3, CacheWrite: 3}} {
 		if u.Validate() == nil {
 			t.Errorf("accepted %+v", u)
 		}

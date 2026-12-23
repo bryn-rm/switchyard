@@ -3,6 +3,8 @@ package mock
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,15 +16,29 @@ type Provider struct {
 	Latency time.Duration
 }
 
+// RetryAfter is the delay reported by the rate-limit model.
+const RetryAfter = 2 * time.Second
+
+// Each failure model accepts valid requests and then fails the same way.
+var failures = map[string]domain.ProviderError{
+	"error":        {Kind: domain.Unavailable, Retryable: true},
+	"rate-limit":   {Kind: domain.RateLimited, Retryable: true, RetryAfter: RetryAfter},
+	"timeout":      {Kind: domain.Timeout, Retryable: true},
+	"malformed":    {Kind: domain.UpstreamFailure},
+	"unauthorized": {Kind: domain.AuthFailed},
+	"rejected":     {Kind: domain.Rejected},
+}
+
+// FailureModels lists the upstream IDs that simulate provider failures.
+func FailureModels() []string { return slices.Sorted(maps.Keys(failures)) }
+
 func (Provider) ID() string { return "mock" }
 
 func (Provider) Capabilities(model string) (domain.Capabilities, error) {
-	switch model {
-	case "chat", "error":
-		return domain.Capabilities{Text: true, ContextWindow: 4096, MaxOutputTokens: 1024}, nil
-	default:
+	if _, fails := failures[model]; model != "chat" && !fails {
 		return domain.Capabilities{}, domain.ErrModelNotFound
 	}
+	return domain.Capabilities{Text: true, ContextWindow: 4096, MaxOutputTokens: 1024}, nil
 }
 
 func (Provider) Stream(context.Context, domain.Request) (providers.Stream, error) {
@@ -74,8 +90,8 @@ func (p Provider) Complete(ctx context.Context, r domain.Request) (*domain.Respo
 		case <-timer.C:
 		}
 	}
-	if r.Model.Upstream == "error" {
-		return nil, &domain.ProviderError{Kind: domain.Unavailable, Retryable: true}
+	if failure, ok := failures[r.Model.Upstream]; ok {
+		return nil, &failure
 	}
 	finish := domain.Stop
 	if limit < len(words) {

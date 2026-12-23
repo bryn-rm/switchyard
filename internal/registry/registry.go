@@ -2,8 +2,6 @@
 package registry
 
 import (
-	"context"
-	"crypto/rand"
 	"fmt"
 	"slices"
 	"strings"
@@ -43,33 +41,20 @@ func (r *Registry) Register(p providers.Provider, upstream string, local bool, a
 	return nil
 }
 
-func (r *Registry) Resolve(name string) (domain.Model, error) {
+// Resolve looks up an exact model ID or alias without contacting the provider.
+func (r *Registry) Resolve(name string) (domain.Model, providers.Provider, error) {
 	e, ok := r.models[name]
 	if !ok {
-		return domain.Model{}, domain.ErrModelNotFound
+		return domain.Model{}, nil, domain.ErrModelNotFound
 	}
-	return e.model, nil
+	return e.model, e.provider, nil
 }
 
-// Complete performs one explicit lookup and one attempt, without fallback.
-func (r *Registry) Complete(ctx context.Context, req domain.Request) (*domain.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// Models maps every public name, including aliases, to its model.
+func (r *Registry) Models() map[string]domain.Model {
+	models := make(map[string]domain.Model, len(r.models))
+	for name, e := range r.models {
+		models[name] = e.model
 	}
-	if err := req.Validate(); err != nil {
-		return nil, err
-	}
-	e, ok := r.models[req.RequestedModel]
-	if !ok {
-		return nil, domain.ErrModelNotFound
-	}
-	if err := e.model.Capabilities.Check(req); err != nil {
-		return nil, err
-	}
-	if req.Stream {
-		return nil, domain.ErrUnsupported
-	}
-	req.Model = e.model
-	req.AttemptID = rand.Text()
-	return e.provider.Complete(ctx, req)
+	return models
 }

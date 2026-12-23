@@ -2,9 +2,7 @@ package api
 
 import "net/http"
 
-func NewHandler(ready func() bool, service Completer) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/chat/completions", chatHandler(service))
+func registerProbes(mux *http.ServeMux, ready func() bool) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
@@ -15,5 +13,4 @@ func NewHandler(ready func() bool, service Completer) http.Handler {
 		}
 		w.Write([]byte("ready\n"))
 	})
-	return mux
 }

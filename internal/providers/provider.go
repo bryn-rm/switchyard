@@ -7,6 +7,8 @@ import (
 )
 
 // Provider handles one attempt. Capabilities takes the upstream model ID.
+// Failures must be a domain.RequestError, a *domain.ProviderError or the
+// context's error. Every implementation must pass the providertest suite.
 type Provider interface {
 	ID() string
 	Capabilities(model string) (domain.Capabilities, error)

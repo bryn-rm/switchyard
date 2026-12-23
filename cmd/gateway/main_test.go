@@ -1,17 +1,31 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bryn-rm/switchyard/internal/config"
 )
+
+// TestMain lets a test run the real process by executing this binary again.
+func TestMain(m *testing.M) {
+	if os.Getenv("SWITCHYARD_TEST_PROCESS") != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 func listen(t *testing.T) net.Listener {
 	t.Helper()
@@ -80,5 +94,62 @@ func TestShutdown(t *testing.T) {
 				t.Fatal("server did not stop")
 			}
 		})
+	}
+}
+
+func TestSecondSignalEndsDrain(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "SWITCHYARD_TEST_PROCESS=1", "SWITCHYARD_ADDR=127.0.0.1:0", "SWITCHYARD_SHUTDOWN_TIMEOUT=1m")
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+
+	lines := bufio.NewScanner(stderr)
+	waitFor := func(message string) map[string]any {
+		for lines.Scan() {
+			var line map[string]any
+			if json.Unmarshal(lines.Bytes(), &line) == nil && line["msg"] == message {
+				return line
+			}
+		}
+		t.Fatalf("no %q log line", message)
+		return nil
+	}
+	conn, err := net.Dial("tcp", waitFor("gateway listening")["addr"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// An unfinished request keeps the drain waiting. The server answers 100
+	// Continue once the handler starts reading the body.
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n")
+	if line, err := bufio.NewReader(conn).ReadString('\n'); err != nil || line != "HTTP/1.1 100 Continue\r\n" {
+		t.Fatalf("got %q, %v", line, err)
+	}
+
+	cmd.Process.Signal(syscall.SIGTERM)
+	waitFor("gateway shutting down")
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timeout := time.After(5 * time.Second)
+	for {
+		// Default handling returns just after the log line, so keep signalling.
+		cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+			if status := cmd.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != syscall.SIGTERM {
+				t.Fatalf("exit: %v", cmd.ProcessState)
+			}
+			return
+		case <-timeout:
+			t.Fatal("second signal ignored")
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }

@@ -10,7 +10,28 @@ import (
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 	"github.com/bryn-rm/switchyard/internal/providers"
+	"github.com/bryn-rm/switchyard/internal/providers/providertest"
 )
+
+func TestContract(t *testing.T) {
+	models := map[providertest.Scenario]string{
+		providertest.RateLimited:  "rate-limit",
+		providertest.Unavailable:  "error",
+		providertest.Timeout:      "timeout",
+		providertest.Malformed:    "malformed",
+		providertest.Unauthorized: "unauthorized",
+		providertest.Rejected:     "rejected",
+	}
+	providertest.Run(t, func(t *testing.T, s providertest.Scenario) (providers.Provider, string) {
+		if s == providertest.Hang {
+			return Provider{Latency: time.Hour}, "chat"
+		}
+		if model, ok := models[s]; ok {
+			return Provider{}, model
+		}
+		return Provider{}, "chat"
+	})
+}
 
 func request() domain.Request {
 	return domain.Request{RequestedModel: "mock/chat", Model: domain.Model{ID: "mock/chat", Upstream: "chat"},
@@ -41,22 +62,12 @@ func TestCompletion(t *testing.T) {
 	}
 }
 
-func TestFailures(t *testing.T) {
+func TestContextLimit(t *testing.T) {
 	p := Provider{}
 	req := request()
-	if s, err := p.Stream(t.Context(), req); s != nil || !errors.Is(err, domain.ErrUnsupported) {
-		t.Fatal("expected unsupported stream")
-	}
 	req.Messages[0].Content[0].Text = strings.Repeat("a ", 4096)
 	if _, err := p.Complete(t.Context(), req); err != domain.ErrContextLength {
 		t.Fatalf("context limit: %v", err)
-	}
-	req = request()
-	req.Model.Upstream = "error"
-	_, err := p.Complete(t.Context(), req)
-	var pe *domain.ProviderError
-	if !errors.As(err, &pe) || pe.Kind != domain.Unavailable || !pe.Retryable {
-		t.Fatalf("failure: %v", err)
 	}
 }
 

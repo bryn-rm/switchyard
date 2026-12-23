@@ -2,6 +2,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -44,6 +45,17 @@ type Message struct {
 	Content    []ContentBlock
 	ToolCalls  []ToolCall
 	ToolCallID string
+	// ProviderData is set only on assistant messages.
+	ProviderData *ProviderData
+}
+
+// ProviderData is opaque state, such as signed reasoning, that one provider
+// needs back unchanged on later turns. It holds the provider's own form of the
+// whole assistant message, so block order survives. Never log or interpret it
+// outside that provider's adapter.
+type ProviderData struct {
+	Provider string
+	Data     json.RawMessage
 }
 
 type ContentBlock struct {
@@ -79,13 +91,22 @@ func (r Request) Validate() error {
 		if len(m.Content) == 0 && len(m.ToolCalls) == 0 {
 			return ErrMessages
 		}
+		if d := m.ProviderData; d != nil && (m.Role != Assistant || d.Provider == "" || !json.Valid(d.Data)) {
+			return ErrMessages
+		}
+		// Models can return empty text and tools can return nothing, so only
+		// instructions and user turns need visible text.
+		blank := m.Role != Assistant && m.Role != Tool
 		for _, block := range m.Content {
 			if block.Type != "text" {
 				return ErrUnsupported
 			}
-			if strings.TrimSpace(block.Text) == "" {
-				return ErrMessages
+			if strings.TrimSpace(block.Text) != "" {
+				blank = false
 			}
+		}
+		if blank {
+			return ErrMessages
 		}
 		for _, call := range m.ToolCalls {
 			if call.ID == "" || strings.TrimSpace(call.Name) == "" {
@@ -152,14 +173,20 @@ const (
 	Estimated    UsageSource = "estimated"
 )
 
+// Usage counts tokens. Input includes the cached portions, which are priced
+// separately: CacheRead was served from a provider cache, CacheWrite stored.
 type Usage struct {
-	Input, Output, Total int
-	Source               UsageSource
+	Input, Output, Total  int
+	CacheRead, CacheWrite int
+	Source                UsageSource
 }
 
 func (u Usage) Validate() error {
-	if u.Input < 0 || u.Output < 0 || u.Total < 0 {
+	if u.Input < 0 || u.Output < 0 || u.Total < 0 || u.CacheRead < 0 || u.CacheWrite < 0 {
 		return errors.New("negative token count")
+	}
+	if u.CacheRead+u.CacheWrite > u.Input {
+		return errors.New("cached tokens exceed input tokens")
 	}
 	return nil
 }

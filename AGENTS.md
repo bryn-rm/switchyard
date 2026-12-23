@@ -14,6 +14,7 @@
 - Keep process wiring in `cmd/gateway` and implementation packages in `internal`. Prefer the Go standard library. Introduce packages and interfaces only for concrete needs.
 - Keep HTTP handling provider independent. Propagate cancellation, bound waits and handle errors explicitly.
 - Validate configuration at startup. Use structured logs and keep credentials, prompts and sensitive payloads out of logs, fixtures and version control.
+- Run every provider adapter through `internal/providers/providertest` with offline fixtures.
 - Test behavior and failure paths. Keep tests deterministic, offline and independent of provider credentials.
 - For infrastructure changes, verify `make infra-up`, `make infra-status` and `make infra-down` in an isolated Compose project. Preserve existing volumes and local credentials.
 - Update the README and environment example when startup or configuration changes. Run `make fmt`, `make vet`, `make test`, `make race` and `make build`. Review the diff and report any checks that could not run.

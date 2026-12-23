@@ -17,3 +17,21 @@ fmt:
 
 vet:
 	go vet ./...
+
+.PHONY: infra-up infra-down infra-status
+
+.env.postgres:
+	@set -e; tmp=$$(mktemp .env.postgres.XXXXXX); \
+		trap 'rm -f "$$tmp"' EXIT; \
+		password=$$(openssl rand -hex 32); \
+		printf 'POSTGRES_PASSWORD=%s\n' "$$password" > "$$tmp"; \
+		ln "$$tmp" $@
+
+infra-up: .env.postgres
+	docker compose up --wait --wait-timeout 90
+
+infra-down:
+	docker compose down
+
+infra-status:
+	docker compose ps

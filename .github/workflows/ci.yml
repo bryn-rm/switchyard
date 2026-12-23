@@ -25,3 +25,13 @@ jobs:
       - run: make test
       - run: make race
       - run: make build
+
+  infrastructure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: make infra-up
+      - run: make infra-status
+      - if: always()
+        run: make infra-down

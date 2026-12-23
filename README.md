@@ -1,7 +1,8 @@
 # Switchyard
 
 Switchyard is a provider-agnostic LLM inference gateway in development.
-Phase 0A provides only the HTTP server and health probes. There is no inference API yet.
+The gateway serves HTTP health probes. Phase 0B adds optional local PostgreSQL
+and Redis services. The gateway does not use them yet or serve inference requests.
 
 ## Run locally
 
@@ -23,7 +24,41 @@ Readiness reports `ready` while the process is accepting work. On Ctrl+C
 or SIGTERM, readiness switches to 503 and the server stops accepting
 connections. Active requests have up to 10 seconds by default to finish.
 
-## Configuration
+## Local infrastructure
+
+With Docker, Compose (with `up --wait --wait-timeout`) and OpenSSL, run the following
+from the repository root.
+
+```sh
+make infra-up
+make infra-status
+```
+
+Startup waits for an authenticated PostgreSQL query and a Redis `PONG`.
+Both ports bind to loopback. Keep these services private, especially Redis,
+which runs without authentication for local development.
+
+| Service | Default address | Storage |
+| --- | --- | --- |
+| PostgreSQL 17 | `127.0.0.1:5432` | Named volume `postgres_data` |
+| Redis 7.4 | `127.0.0.1:6379` | In memory, cleared on restart |
+
+The PostgreSQL database and user are both `switchyard`. On first startup,
+Make generates a password in the Git-ignored `.env.postgres`. Keep this file
+with your local volume. Regenerating it won't change an existing database's
+password. To use the bundled clients, run either command.
+
+```sh
+docker compose exec postgres psql -U switchyard -d switchyard
+docker compose exec redis redis-cli
+```
+
+If the host ports are busy, set `POSTGRES_PORT` and `REDIS_PORT` in a local
+`.env` file or prefix `make infra-up` with the overrides. Compose reads
+`.env` automatically. Run `make infra-down` to remove the containers and
+network while retaining PostgreSQL data.
+
+## Gateway configuration
 
 Unset or empty variables use the defaults in [.env.example](.env.example).
 The gateway reads the process environment and writes JSON logs to stderr.

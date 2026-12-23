@@ -1,0 +1,92 @@
+# Inference contracts
+
+These are requirements for the [planned request path](README.md). They
+describe observable behavior. Go declarations, wire fixtures and storage
+schemas belong to the phases that implement them.
+
+## One request, multiple attempts
+
+A request represents the client's intent. Assign it one gateway request ID
+at ingress. Keep the requested model or alias immutable. Each upstream call,
+including a retry to the same model, gets a distinct attempt ID linked to the
+request. Record the resolved provider and model, outcome and usage per attempt.
+An upstream request ID, when supplied, is separate from both gateway IDs.
+
+### Canonical values for Phase 1A
+
+| Value | Information to preserve | Validation or invariant |
+| --- | --- | --- |
+| Request | Requested model, ordered messages, generation options, stream intent and tool definitions | Require a model and messages. Preserve the distinction between omitted options and explicit zero values. |
+| Message and content | Role, ordered typed content blocks, tool calls and tool result references | Reject malformed role/content combinations. Preserve block order and tool call IDs. |
+| Tool definition and call | Name, argument schema, call ID and arguments | Assemble fragments by call identity. The gateway transports calls and results without executing tools. |
+| Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools, structured output and deployment policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. |
+| Response | Actual model, ordered choices, assistant content, tool calls, finish reasons and usage | Preserve the selected model even when the request used an alias. |
+| Finish reason | Normal stop, length limit, tool calls, filtering or unknown outcome | An unknown upstream reason must never become a normal stop by default. |
+| Usage | Input, output and total tokens when available, plus whether counts are reported, estimated or unknown | Reject negative counts. Missing usage cannot establish zero cost. |
+| Stream event | Ordered content or tool deltas, choice and call identifiers, usage, completion or error | Preserve order within each choice. Emit one terminal outcome and no further events. |
+| Provider error | Stable category, safe description, retry information and optional upstream correlation ID | Keep credentials, raw responses and provider-specific error types out of public errors. |
+
+Representing a feature in the domain does not enable it at the HTTP boundary.
+Reject unsupported semantics explicitly. For example, a request requiring
+tools cannot be converted to plain text just to fit a model.
+
+## Provider and HTTP boundaries
+
+The planned provider operations are identity (`ID`), per-model capability
+lookup (`Capabilities`), one completion (`Complete`) and one event stream
+(`Stream`). Completion and streaming receive a context and a canonical
+request resolved to one upstream model. Each call represents at most one
+upstream attempt. Return a canonical result or a classified error.
+
+Execution owns cancellation and closes an opened stream on every exit path.
+Adapters must stop upstream work on cancellation, bound buffering and surface
+malformed or prematurely terminated streams as failures. The HTTP layer
+owns OpenAI-compatible JSON, server-sent events and public error mapping.
+Adapters must never write to an HTTP response writer.
+
+## Failure and retry rules
+
+| Condition | Required action |
+| --- | --- |
+| Invalid request, denied access or no eligible model | Reject before inference. Keep validation, authorization and capability errors distinguishable. |
+| Shared admission required and Redis unavailable | Fail closed. Do not dispatch using a replica-local allowance. |
+| Budget required and reservation denied or unconfirmed | Stop before dispatch. Release any acquired concurrency permit. |
+| Connection failure, upstream 429, 5xx or attempt timeout | Consider a bounded retry with backoff and jitter only while time and attempts remain. |
+| Provider credentials rejected or capability unavailable | Do not repeat the same failing configuration. Only consider an eligible, policy-authorized alternative. |
+| Client cancellation or exhausted request deadline | Cancel upstream work, stop retries and retain any outstanding accounting obligations. |
+| Output committed, then upstream failure | Terminate the response as failed. Never splice a second provider into the stream or send a second HTTP status. |
+
+The cancellation, deadline and response commitment rules take precedence
+over retryable errors. Committing HTTP headers counts even if the client
+has yet to receive a token.
+
+All attempts share the original deadline. Before every dispatch, recheck
+eligibility and available budget coverage. An explicit model stays fixed
+unless policy permits substitution. A private request stays on approved
+local deployments even if every local model fails. Record the policy version
+and the reason for each selection or rejection.
+
+## Cleanup and reconciliation
+
+- Release concurrency permits on all exits. Expiry covers a crashed worker.
+  Reconcile estimated token consumption with observed usage when available.
+- Reserve a conservative maximum cost atomically before billable work.
+  Use fixed-precision amounts and versioned prices. Settle each attempt
+  idempotently and release only the unused portion of its reservation.
+- A failed or cancelled call may still be billable. Retain a conservative
+  liability for unknown usage. If settlement fails, keep enough durable
+  state for recovery. Bound cleanup separately from the client deadline.
+- Correlate structured logs and traces with request and attempt IDs. Keep
+  IDs out of metric labels. Exclude credentials, prompts, completions and
+  tool payloads from telemetry.
+
+### Worked failure case
+
+A project allows fallback for an alias. Attempt A times out after dispatch
+and before any output. Its charge is unknown. If A holds 6 budget units and
+the project has 10 total available before A, only 4 remain for attempt B.
+A fallback needing 5 must be refused. A fallback needing 3 can proceed if
+it passes the other checks. If B consumes 2, release its unused 1 and keep
+A's 6 reserved until reconciliation. Replaying B's settlement must leave the
+same balance. If the gateway had already sent A's first token to the
+client, B would be forbidden regardless of budget.

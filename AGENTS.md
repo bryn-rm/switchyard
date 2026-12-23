@@ -4,7 +4,8 @@
 
 - Inspect the working tree, applicable build plan and local toolchain before editing. Preserve unrelated changes.
 - Implement only the requested phase. Treat future milestones as context. Stop for review after the phase audit.
-- Phase 0B adds local PostgreSQL and Redis through Docker Compose. Keep gateway startup, probes and Go tests independent of these services. Leave architecture contracts and ADRs for Phase 0C. vLLM is deferred.
+- Review the [architecture and decisions](docs/architecture/README.md) and [inference contracts](docs/architecture/contracts.md) before changing component boundaries. Update affected contracts and record changes to architectural decisions in `docs/adr`.
+- Keep gateway startup, probes and Go unit tests independent of local Compose services. vLLM is deferred.
 - Finish with changed files, commands and results, design decisions, limitations and recommended next steps. Distinguish local checks from hosted CI results.
 - Do not commit or push unless explicitly requested.
 

@@ -1,8 +1,13 @@
 # Switchyard
 
 Switchyard is a provider-agnostic LLM inference gateway in development.
-The gateway serves HTTP health probes. Phase 0B adds optional local PostgreSQL
-and Redis services. The gateway does not use them yet or serve inference requests.
+The gateway serves HTTP health probes. Local PostgreSQL and Redis services
+are optional. The gateway does not use them yet or serve inference requests.
+
+The [architecture overview](docs/architecture/README.md) maps the running
+gateway to the planned design and links the decision records. See the
+[inference contracts](docs/architecture/contracts.md) for request handling,
+provider responsibilities and failure cases.
 
 ## Run locally
 

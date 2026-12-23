@@ -1,8 +1,11 @@
 # Inference contracts
 
-These are requirements for the [planned request path](README.md). They
-describe observable behavior. Go declarations, wire fixtures and storage
-schemas belong to the phases that implement them.
+These requirements cover the [current and planned request paths](README.md).
+Phase 1 implements one non-streaming text completion per request, with a
+five-second execution deadline. The registry resolves an exact ID or static
+alias once. The mock supports no tools or streaming. The types for those
+features describe the boundary for later phases. Retry, admission and
+settlement rules below apply once those capabilities are introduced.
 
 ## One request, multiple attempts
 
@@ -32,7 +35,7 @@ tools cannot be converted to plain text just to fit a model.
 
 ## Provider and HTTP boundaries
 
-The planned provider operations are identity (`ID`), per-model capability
+The [provider operations](../../internal/providers/provider.go) are identity (`ID`), per-model capability
 lookup (`Capabilities`), one completion (`Complete`) and one event stream
 (`Stream`). Completion and streaming receive a context and a canonical
 request resolved to one upstream model. Each call represents at most one

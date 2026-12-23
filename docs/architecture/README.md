@@ -3,8 +3,8 @@
 ## What runs today
 
 [The gateway process](../../cmd/gateway/main.go) reads [environment configuration](../../internal/config/config.go),
-opens one HTTP listener and writes structured logs to stderr. Its only
-[handlers](../../internal/api/health.go) are the probes.
+opens one HTTP listener and writes structured logs to stderr. The
+[probes](../../internal/api/health.go) report process state.
 
 | Request | While serving | During shutdown, if the handler is reached |
 | --- | --- | --- |
@@ -19,11 +19,21 @@ After the listener closes, a new probe may fail to connect.
 checks. The gateway has no clients for either service. Developers can start
 the gateway and run Go tests with both services stopped.
 
+### Phase 1 request path
+
+`POST /v1/chat/completions` passes through the [HTTP translator](../../internal/api/chat.go),
+[model registry](../../internal/registry/registry.go) and one
+[mock provider](../../internal/providers/mock/mock.go) attempt. The
+[domain](../../internal/domain/chat.go) has no transport dependencies.
+The gateway assigns request and attempt IDs separately, preserves the
+requested model and reports the resolved model. No credentials or external
+services are involved. See the [supported request subset](../../README.md#try-a-chat-completion).
+
 ## Target architecture
 
-The following design guides future phases. Inference and management endpoints
-are still unimplemented. The first end-to-end path will use a deterministic
-mock, with each later phase adding its own controls and tests.
+The following diagram shows the eventual request path. Authentication,
+distributed admission, dynamic routing, accounting, streaming and the
+management API are future work.
 
 ```text
 Client
@@ -65,13 +75,13 @@ the process but uses separate admin authorization. A project inference key
 cannot confer management access. Scope policy, usage and budget records to
 the authenticated project.
 
-### Implementation sequence
+### Phase 1 implementation
 
 1. **1A** defines canonical values and validation with table-driven tests.
-2. **1B** introduces the provider contract and deterministic mock. Exercise
-   cancellation, unsupported capabilities, failures and usage offline.
+2. **1B** introduces the provider contract and deterministic mock with
+   offline tests of cancellation, unsupported capabilities, failures and usage.
 3. **1C** exposes chat completions through the mock.
-4. **1D** verifies the supported HTTP surface with OpenAI SDK compatibility tests.
+4. **1D** verifies the supported HTTP surface with [OpenAI SDK compatibility tests](../../tests/compat/test_chat.py).
 
 OpenAI, Anthropic, Gemini and optional Ollama follow in Phase 2. An absent
 Ollama installation must leave other providers usable. vLLM is deferred.

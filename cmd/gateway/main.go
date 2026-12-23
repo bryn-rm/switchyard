@@ -14,6 +14,8 @@ import (
 
 	"github.com/bryn-rm/switchyard/internal/api"
 	"github.com/bryn-rm/switchyard/internal/config"
+	"github.com/bryn-rm/switchyard/internal/providers/mock"
+	"github.com/bryn-rm/switchyard/internal/registry"
 )
 
 func main() {
@@ -32,12 +34,21 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	models := registry.New()
+	provider := mock.Provider{Latency: 10 * time.Millisecond}
+	if err := models.Register(provider, "chat", true, "switchyard/auto"); err != nil {
+		return err
+	}
+	if err := models.Register(provider, "error", true); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	srv := &http.Server{
-		Handler:           api.NewHandler(func() bool { return ctx.Err() == nil }),
+		Handler:           api.NewHandler(func() bool { return ctx.Err() == nil }, models),
+		ReadTimeout:       10 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,

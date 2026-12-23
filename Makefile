@@ -1,4 +1,6 @@
-.PHONY: build run test race fmt vet
+.PHONY: build run test race fmt vet test-sdk
+
+PYTHON ?= python3
 
 build:
 	go build -o bin/gateway ./cmd/gateway
@@ -8,6 +10,9 @@ run: build
 
 test:
 	go test ./...
+
+test-sdk: build
+	$(PYTHON) tests/compat/test_chat.py -v
 
 race:
 	go test -race ./...

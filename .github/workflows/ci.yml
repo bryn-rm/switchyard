@@ -25,6 +25,11 @@ jobs:
       - run: make test
       - run: make race
       - run: make build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r tests/compat/requirements.txt
+      - run: make test-sdk
 
   infrastructure:
     runs-on: ubuntu-latest

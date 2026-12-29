@@ -42,10 +42,11 @@ func Run(t *testing.T, fixture Fixture) {
 		if p.ID() == "" || strings.Contains(p.ID(), "/") {
 			t.Errorf("invalid provider ID %q", p.ID())
 		}
-		if caps, err := p.Capabilities(model); err != nil || !caps.Text || caps.ContextWindow < 1 || caps.MaxOutputTokens < 1 {
-			t.Errorf("capabilities: %+v, %v", caps, err)
+		m, err := p.Model(model)
+		if err != nil || m.Validate() != nil || m.Provider != p.ID() || m.Upstream != model {
+			t.Errorf("model: %+v, %v, %v", m, err, m.Validate())
 		}
-		if _, err := p.Capabilities("no-such-model"); !errors.Is(err, domain.ErrModelNotFound) {
+		if _, err := p.Model("no-such-model"); !errors.Is(err, domain.ErrModelNotFound) {
 			t.Errorf("unknown model: %v", err)
 		}
 	})
@@ -53,7 +54,7 @@ func Run(t *testing.T, fixture Fixture) {
 	for scenario, finish := range map[Scenario]domain.FinishReason{Success: domain.Stop, Truncated: domain.Length} {
 		t.Run(string(scenario), func(t *testing.T) {
 			p, model := fixture(t, scenario)
-			req := request(t, p, model)
+			req := Request(t, p, model)
 			if scenario == Truncated {
 				one := 1
 				req.MaxTokens = &one
@@ -87,7 +88,7 @@ func Run(t *testing.T, fixture Fixture) {
 	} {
 		t.Run(string(scenario), func(t *testing.T) {
 			p, model := fixture(t, scenario)
-			resp, err := p.Complete(t.Context(), request(t, p, model))
+			resp, err := p.Complete(t.Context(), Request(t, p, model))
 			var got *domain.ProviderError
 			if resp != nil || !errors.As(err, &got) {
 				t.Fatalf("got %+v, %v", resp, err)
@@ -100,10 +101,17 @@ func Run(t *testing.T, fixture Fixture) {
 
 	t.Run("unsupported features", func(t *testing.T) {
 		p, model := fixture(t, Success)
-		req := request(t, p, model)
+		req := Request(t, p, model)
 		if !req.Model.Capabilities.Streaming {
 			if s, err := p.Stream(t.Context(), req); s != nil || !errors.Is(err, domain.ErrUnsupported) {
 				t.Errorf("stream: %v, %v", s, err)
+			}
+		}
+		if !req.Model.Capabilities.Temperature {
+			warm := req
+			warm.Temperature = new(float64)
+			if _, err := p.Complete(t.Context(), warm); !errors.Is(err, domain.ErrNoTemperature) {
+				t.Errorf("temperature: %v", err)
 			}
 		}
 		if !req.Model.Capabilities.Tools {
@@ -134,7 +142,7 @@ func Run(t *testing.T, fixture Fixture) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, model := fixture(t, Hang)
-			req := request(t, p, model)
+			req := Request(t, p, model)
 			ctx, cancel := tc.start(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
@@ -151,16 +159,15 @@ func Run(t *testing.T, fixture Fixture) {
 	}
 }
 
-func request(t *testing.T, p providers.Provider, model string) domain.Request {
+// Request returns a minimal valid request for one of the provider's models.
+func Request(t *testing.T, p providers.Provider, model string) domain.Request {
 	t.Helper()
-	caps, err := p.Capabilities(model)
+	m, err := p.Model(model)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := p.ID() + "/" + model
 	return domain.Request{
-		RequestID: "request", AttemptID: "attempt", RequestedModel: id,
-		Model:    domain.Model{ID: id, Provider: p.ID(), Upstream: model, Capabilities: caps},
+		RequestID: "request", AttemptID: "attempt", RequestedModel: m.ID, Model: m,
 		Messages: []domain.Message{{Role: domain.User, Content: []domain.ContentBlock{{Type: "text", Text: "Hello"}}}},
 	}
 }

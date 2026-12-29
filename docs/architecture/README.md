@@ -19,19 +19,36 @@ After the listener closes, a new probe may fail to connect.
 checks. The gateway has no clients for either service. Developers can start
 the gateway and run Go tests with both services stopped.
 
-### Phase 1 request path
+### Request path
 
 `POST /v1/chat/completions` passes through [authentication and request logging](../../internal/api/server.go),
 the [HTTP translator](../../internal/api/chat.go) and
 [execution](../../internal/execution/execution.go). Execution resolves the model in the
-[registry](../../internal/registry/registry.go) and makes one
-[mock provider](../../internal/providers/mock/mock.go) attempt. `GET /v1/models` lists the registry. The
+[registry](../../internal/registry/registry.go) and makes one attempt through
+that model's [provider adapter](#provider-adapters). `GET /v1/models` lists the registry. The
 [domain](../../internal/domain/chat.go) has no transport dependencies.
 The gateway assigns request and attempt IDs separately, preserves the
 requested model and reports the resolved model. It logs one line per request
 and one per attempt, joined by request ID. An optional static key protects
-`/v1` and is mandatory off loopback. No provider credentials or external
-services are involved. See the [supported request subset](../../README.md#try-a-chat-completion).
+`/v1` and is mandatory off loopback or with any provider key. See the
+[supported request subset](../../README.md#try-a-chat-completion).
+
+### Provider adapters
+
+| Adapter | Upstream API | Enabled by |
+| --- | --- | --- |
+| [OpenAI](../../internal/providers/openai/openai.go) | Responses | API key |
+| [Anthropic](../../internal/providers/anthropic/anthropic.go) | Messages | API key |
+| [Gemini](../../internal/providers/gemini/gemini.go) | `generateContent` | API key |
+| [Ollama](../../internal/providers/ollama/ollama.go) | Native chat | List of models |
+| [Mock](../../internal/providers/mock/mock.go) | None | Always |
+
+The HTTP adapters share a [client](../../internal/providers/upstream/upstream.go) that makes
+one bounded JSON exchange, follows no redirects and turns failures into domain
+errors. Each hosted adapter has a catalog of models with limits, features,
+prices, deployment and data policy. The registry validates that metadata at
+startup without contacting anyone. Prices and data policy are recorded for
+routing and accounting, which do not exist yet.
 
 ## Target architecture
 
@@ -88,8 +105,12 @@ the authenticated project.
 3. **1C** exposes chat completions and the model list through the mock.
 4. **1D** verifies the supported HTTP surface with [OpenAI SDK compatibility tests](../../tests/compat/test_chat.py).
 
-OpenAI, Anthropic, Gemini and optional Ollama follow in Phase 2. An absent
-Ollama installation must leave other providers usable. vLLM is deferred.
+### Phase 2 implementation
+
+OpenAI (**2A**), Anthropic (**2B**), Gemini (**2C**) and optional Ollama
+(**2D**) complete text requests. An absent Ollama installation leaves other
+providers usable. [Live tests](../../internal/providers/live_test.go) are opt-in. Streaming and
+tools follow in Phase 3. vLLM is deferred.
 
 ## Architecture decision records
 
@@ -103,6 +124,7 @@ is the reference for which features have shipped.
 | [0003 · State ownership](../adr/0003-state-ownership.md) | Durable liabilities survive loss of admission state |
 | [0004 · Routing and fallback](../adr/0004-routing-and-fallback.md) | Every attempt must satisfy project policy and respect committed output |
 | [0005 · Opaque provider state](../adr/0005-opaque-provider-state.md) | Clients return provider reasoning unchanged through an API extension |
+| [0006 · Provider adapters](../adr/0006-provider-adapters.md) | Small HTTP adapters with a checked model catalog, and no provider SDKs |
 
 When a decision changes, add a numbered record with context, decision,
 alternatives and consequences. Link the superseding record from the old one

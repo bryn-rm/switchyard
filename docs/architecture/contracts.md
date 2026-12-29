@@ -1,9 +1,9 @@
 # Inference contracts
 
 These requirements cover the [current and planned request paths](README.md).
-Phase 1 implements one non-streaming text completion per request, with a
+The gateway implements one non-streaming text completion per request, with a
 configurable execution deadline that starts once the body is read. The registry resolves an exact ID or static
-alias once. The mock supports no tools or streaming. The types for those
+alias once. No adapter supports tools or streaming yet. The types for those
 features describe the boundary for later phases. Retry, admission and
 settlement rules below apply once those capabilities are introduced.
 
@@ -15,7 +15,7 @@ including a retry to the same model, gets a distinct attempt ID linked to the
 request. Record the resolved provider and model, outcome and usage per attempt.
 An upstream request ID, when supplied, is separate from both gateway IDs.
 
-### Canonical values for Phase 1A
+### Canonical values
 
 | Value | Information to preserve | Validation or invariant |
 | --- | --- | --- |
@@ -23,7 +23,8 @@ An upstream request ID, when supplied, is separate from both gateway IDs.
 | Message and content | Role, ordered typed content blocks, tool calls and tool result references | Reject malformed role/content combinations. Preserve block order and tool call IDs. Assistant and tool text may be empty. |
 | Provider data | Opaque provider state for one assistant message, with the provider that produced it | Return it only to that provider. Never log or interpret it outside the adapter. |
 | Tool definition and call | Name, argument schema, call ID and arguments | Assemble fragments by call identity. The gateway transports calls and results without executing tools. |
-| Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools, structured output and deployment policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. |
+| Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools, structured output, temperature, deployment and data policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. A feature stays off until the adapter implements it, even if the model has it. |
+| Price | Version, effective date and integer rates for input, cache reads, cache writes and output, with an optional tier for long input | Validate at startup. A hosted model without a price cannot be registered. |
 | Response | Actual model, ordered choices, assistant content, tool calls, finish reasons and usage | Preserve the selected model even when the request used an alias. |
 | Finish reason | Normal stop, length limit, tool calls, filtering or unknown outcome | An unknown upstream reason must never become a normal stop by default. |
 | Usage | Input, output and total tokens when available, cached input portions, plus whether counts are reported, estimated or unknown | Reject negative counts. Input includes cached tokens. Missing usage cannot establish zero cost. |
@@ -36,8 +37,8 @@ tools cannot be converted to plain text just to fit a model.
 
 ## Provider and HTTP boundaries
 
-The [provider operations](../../internal/providers/provider.go) are identity (`ID`), per-model capability
-lookup (`Capabilities`), one completion (`Complete`) and one event stream
+The [provider operations](../../internal/providers/provider.go) are identity (`ID`), offline model
+metadata (`Model`), one completion (`Complete`) and one event stream
 (`Stream`). Completion and streaming receive a context and a canonical
 request resolved to one upstream model. Each call represents at most one
 upstream attempt. Return a canonical result or a classified error: a request
@@ -46,10 +47,23 @@ else with a generic upstream failure and logs only its Go type, since raw
 client errors can contain URLs, keys or prompts. Every adapter must pass the
 [contract suite](../../internal/providers/providertest/providertest.go) with offline fixtures.
 
-Provider errors distinguish rate limits, unavailability, timeouts, rejected
-credentials, rejected requests and other upstream failures. Clients see
-rejected gateway credentials as a generic upstream failure. The attempt log
-records the real category.
+Provider errors distinguish rate limits, exhausted accounts, unavailability,
+timeouts, rejected credentials, rejected requests and other upstream
+failures. An exhausted account is never retryable, even when the provider
+reports it as status 429. Clients see rejected gateway credentials and
+exhausted accounts as a generic upstream failure. The attempt log records the
+real category. A model unknown to the provider is reported as not found.
+
+Data policy says where a prompt may go. `local_only` never leaves the
+gateway's machine. `operator_hosted` goes to another host the operator chose,
+and `third_party` to a hosted provider under the operator's terms. Only
+`local_only` can satisfy a private request. The Ollama adapter checks the
+server's own metadata before each prompt, because Ollama can also forward a
+model to its hosted service.
+
+Clients can alter the provider data they return. Before replaying it, an
+adapter checks that it holds only assistant text and reasoning. Other content
+could refer to files or stored responses in the operator's account.
 
 Execution owns cancellation and closes an opened stream on every exit path.
 Adapters must stop upstream work on cancellation, bound buffering and surface
@@ -65,7 +79,7 @@ Adapters must never write to an HTTP response writer.
 | Shared admission required and Redis unavailable | Fail closed. Do not dispatch using a replica-local allowance. |
 | Budget required and reservation denied or unconfirmed | Stop before dispatch. Release any acquired concurrency permit. |
 | Connection failure, upstream 429, 5xx or attempt timeout | Consider a bounded retry with backoff and jitter only while time and attempts remain. |
-| Provider credentials rejected or capability unavailable | Do not repeat the same failing configuration. Only consider an eligible, policy-authorized alternative. |
+| Provider credentials rejected, account exhausted or capability unavailable | Do not repeat the same failing configuration. Only consider an eligible, policy-authorized alternative. |
 | Client cancellation or exhausted request deadline | Cancel upstream work, stop retries and retain any outstanding accounting obligations. |
 | Output committed, then upstream failure | Terminate the response as failed. Never splice a second provider into the stream or send a second HTTP status. |
 

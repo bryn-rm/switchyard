@@ -99,7 +99,7 @@ func classify(err error) (error, []slog.Attr) {
 		}
 		return err, attrs
 	case errors.As(err, &re):
-		return err, []slog.Attr{slog.String("error_kind", "request")}
+		return err, []slog.Attr{slog.String("error_kind", "request"), slog.String("error", re.Error())}
 	case errors.Is(err, context.Canceled):
 		return err, []slog.Attr{slog.String("error_kind", "cancelled")}
 	case errors.Is(err, context.DeadlineExceeded):

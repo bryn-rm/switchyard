@@ -8,17 +8,6 @@ import (
 	"strings"
 )
 
-type Model struct {
-	ID, Provider, Upstream string
-	Capabilities           Capabilities
-	Local                  bool
-}
-
-type Capabilities struct {
-	ContextWindow, MaxOutputTokens           int
-	Text, Streaming, Tools, StructuredOutput bool
-}
-
 type Request struct {
 	RequestID, AttemptID string
 	RequestedModel       string
@@ -132,6 +121,9 @@ func (r Request) Validate() error {
 func (c Capabilities) Check(r Request) error {
 	if !c.Text || (r.Stream && !c.Streaming) || (len(r.Tools) > 0 && !c.Tools) {
 		return ErrUnsupported
+	}
+	if r.Temperature != nil && !c.Temperature {
+		return ErrNoTemperature
 	}
 	for _, m := range r.Messages {
 		if !c.Tools && (m.Role == Tool || len(m.ToolCalls) > 0) {

@@ -55,8 +55,9 @@ func (x *exchange) failProvider(pe *domain.ProviderError) {
 	case domain.Rejected:
 		x.error(400, "invalid_request_error", "provider_rejected_request", "The provider rejected this request.")
 	default:
-		// Rejected gateway credentials are the operator's problem. The attempt
-		// log has the kind, so the client sees only a generic failure.
+		// Rejected gateway credentials and exhausted accounts are the
+		// operator's problem. The attempt log has the kind, so the client sees
+		// only a generic failure.
 		x.error(502, "server_error", "upstream_error", "Provider request failed.")
 	}
 }

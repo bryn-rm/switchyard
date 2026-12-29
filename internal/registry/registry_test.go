@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
@@ -10,13 +11,13 @@ import (
 func TestRegistry(t *testing.T) {
 	r := New()
 	p := mock.Provider{}
-	if err := r.Register(p, "chat", true, "auto"); err != nil {
+	if err := r.Register(p, "chat", "auto"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Register(p, "missing", true); err != domain.ErrModelNotFound {
+	if err := r.Register(p, "missing"); !errors.Is(err, domain.ErrModelNotFound) {
 		t.Fatal(err)
 	}
-	if err := r.Register(p, "error", true, "auto"); err == nil {
+	if err := r.Register(p, "error", "auto"); err == nil {
 		t.Fatal("duplicate alias accepted")
 	}
 	if _, _, err := r.Resolve("mock/error"); err != domain.ErrModelNotFound {
@@ -24,7 +25,7 @@ func TestRegistry(t *testing.T) {
 	}
 	for _, name := range []string{"mock/chat", "auto"} {
 		m, provider, err := r.Resolve(name)
-		if err != nil || provider != p || m.ID != "mock/chat" || m.Upstream != "chat" || !m.Local || !m.Capabilities.Text {
+		if err != nil || provider != p || m.ID != "mock/chat" || m.Upstream != "chat" || m.Deployment != domain.Local || !m.Capabilities.Text {
 			t.Fatalf("%s: %+v, %v", name, m, err)
 		}
 	}

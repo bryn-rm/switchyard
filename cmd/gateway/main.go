@@ -15,7 +15,12 @@ import (
 	"github.com/bryn-rm/switchyard/internal/api"
 	"github.com/bryn-rm/switchyard/internal/config"
 	"github.com/bryn-rm/switchyard/internal/execution"
+	"github.com/bryn-rm/switchyard/internal/providers"
+	"github.com/bryn-rm/switchyard/internal/providers/anthropic"
+	"github.com/bryn-rm/switchyard/internal/providers/gemini"
 	"github.com/bryn-rm/switchyard/internal/providers/mock"
+	"github.com/bryn-rm/switchyard/internal/providers/ollama"
+	"github.com/bryn-rm/switchyard/internal/providers/openai"
 	"github.com/bryn-rm/switchyard/internal/registry"
 )
 
@@ -37,15 +42,9 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	models := registry.New()
-	provider := mock.Provider{Latency: 10 * time.Millisecond}
-	if err := models.Register(provider, "chat", true, "switchyard/auto"); err != nil {
+	models, err := register(cfg)
+	if err != nil {
 		return err
-	}
-	for _, model := range mock.FailureModels() {
-		if err := models.Register(provider, model, true); err != nil {
-			return err
-		}
 	}
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
@@ -72,6 +71,41 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Warn("authentication disabled, set SWITCHYARD_API_KEY to require a key")
 	}
 	return serve(ctx, srv, ln, cfg.ShutdownTimeout, logger)
+}
+
+// register lists the configured providers' models without contacting any
+// provider, so one that is down or absent cannot stop the gateway.
+func register(cfg config.Config) (*registry.Registry, error) {
+	models := registry.New()
+	simulated := mock.Provider{Latency: 10 * time.Millisecond}
+	if err := models.Register(simulated, "chat", "switchyard/auto"); err != nil {
+		return nil, err
+	}
+	type source struct {
+		provider providers.Provider
+		models   []string
+	}
+	sources := []source{
+		{simulated, mock.FailureModels()},
+		{ollama.New(cfg.Ollama.URL, cfg.Ollama.Models, cfg.Ollama.ContextWindow), cfg.Ollama.Models},
+	}
+	if cfg.OpenAIKey != "" {
+		sources = append(sources, source{openai.New(openai.BaseURL, cfg.OpenAIKey), openai.Models()})
+	}
+	if cfg.AnthropicKey != "" {
+		sources = append(sources, source{anthropic.New(anthropic.BaseURL, cfg.AnthropicKey), anthropic.Models()})
+	}
+	if cfg.GeminiKey != "" {
+		sources = append(sources, source{gemini.New(gemini.BaseURL, cfg.GeminiKey), gemini.Models()})
+	}
+	for _, s := range sources {
+		for _, model := range s.models {
+			if err := models.Register(s.provider, model); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return models, nil
 }
 
 func serve(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Duration, logger *slog.Logger) error {

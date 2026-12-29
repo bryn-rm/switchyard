@@ -1,4 +1,4 @@
-.PHONY: build run test race fmt vet test-sdk
+.PHONY: build run test test-live race fmt vet test-sdk
 
 PYTHON ?= python3
 
@@ -10,6 +10,10 @@ run: build
 
 test:
 	go test ./...
+
+# Calls every configured provider and can cost money.
+test-live:
+	SWITCHYARD_LIVE_TESTS=1 go test -count=1 -v -run TestLive ./internal/providers
 
 test-sdk: build
 	$(PYTHON) tests/compat/test_chat.py -v

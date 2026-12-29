@@ -11,11 +11,15 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bryn-rm/switchyard/internal/config"
+	"github.com/bryn-rm/switchyard/internal/domain"
+	"github.com/bryn-rm/switchyard/internal/execution"
 )
 
 // TestMain lets a test run the real process by executing this binary again.
@@ -99,7 +103,9 @@ func TestShutdown(t *testing.T) {
 
 func TestSecondSignalEndsDrain(t *testing.T) {
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "SWITCHYARD_TEST_PROCESS=1", "SWITCHYARD_ADDR=127.0.0.1:0", "SWITCHYARD_SHUTDOWN_TIMEOUT=1m")
+	// Settings and provider keys from the developer's shell must not reach it.
+	env := slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "SWITCHYARD_") })
+	cmd.Env = append(env, "SWITCHYARD_TEST_PROCESS=1", "SWITCHYARD_ADDR=127.0.0.1:0", "SWITCHYARD_SHUTDOWN_TIMEOUT=1m")
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +156,48 @@ func TestSecondSignalEndsDrain(t *testing.T) {
 		case <-timeout:
 			t.Fatal("second signal ignored")
 		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func TestRegister(t *testing.T) {
+	// Nothing listens on this port, as when Ollama is not installed.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	cfg := config.Config{Ollama: config.Ollama{URL: "http://" + ln.Addr().String(), Models: []string{"qwen3:0.6b"}, ContextWindow: 4096}}
+	models, err := register(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, m := range models.Models() {
+		if m.DataPolicy != domain.LocalOnly {
+			t.Errorf("%s is served without a provider key", name)
+		}
+	}
+	run := execution.New(models, slog.New(slog.DiscardHandler))
+	complete := func(model string) error {
+		_, err := run.Complete(t.Context(), domain.Request{RequestedModel: model,
+			Messages: []domain.Message{{Role: domain.User, Content: []domain.ContentBlock{{Type: "text", Text: "Hello"}}}}})
+		return err
+	}
+	var pe *domain.ProviderError
+	if err := complete("ollama/qwen3:0.6b"); !errors.As(err, &pe) || pe.Kind != domain.Unavailable {
+		t.Errorf("absent Ollama: %v", err)
+	}
+	if err := complete("mock/chat"); err != nil {
+		t.Errorf("another provider while Ollama is absent: %v", err)
+	}
+
+	cfg.OpenAIKey, cfg.AnthropicKey, cfg.GeminiKey = "a", "b", "c"
+	if models, err = register(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"openai/gpt-6-luna", "anthropic/claude-haiku-5-5", "gemini/gemini-helium", "ollama/qwen3:0.6b", "mock/chat"} {
+		if _, _, err := models.Resolve(name); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

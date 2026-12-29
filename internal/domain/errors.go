@@ -14,6 +14,8 @@ const (
 	ErrMessages      RequestError = "expected non-empty messages with valid roles and content"
 	ErrTools         RequestError = "each tool requires a name"
 	ErrTemperature   RequestError = "temperature must be between 0 and 2"
+	ErrNoTemperature RequestError = "this model does not support temperature"
+	ErrSystemOrder   RequestError = "this model does not accept a system or developer message at that position"
 	ErrMaxTokens     RequestError = "output token limit must be positive and within model limits"
 	ErrContextLength RequestError = "request exceeds the model context window"
 	ErrUnsupported   RequestError = "requested feature is not supported"
@@ -27,6 +29,9 @@ const (
 	Timeout     ErrorKind = "timeout"
 	// AuthFailed means the provider rejected the gateway's credentials.
 	AuthFailed ErrorKind = "authentication"
+	// QuotaExhausted means the gateway's provider account is out of credit or
+	// over a spending limit. Waiting does not help, unlike RateLimited.
+	QuotaExhausted ErrorKind = "quota_exhausted"
 	// Rejected means the provider considered the request itself invalid.
 	Rejected ErrorKind = "rejected"
 	// UpstreamFailure covers malformed results and unclassified failures.

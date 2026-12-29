@@ -22,14 +22,16 @@ type Registry struct {
 
 func New() *Registry { return &Registry{models: make(map[string]entry)} }
 
-func (r *Registry) Register(p providers.Provider, upstream string, local bool, aliases ...string) error {
-	caps, err := p.Capabilities(upstream)
+// Register adds one of the provider's models under its ID and any aliases.
+func (r *Registry) Register(p providers.Provider, upstream string, aliases ...string) error {
+	model, err := p.Model(upstream)
 	if err != nil {
-		return err
+		return fmt.Errorf("register %s/%s: %w", p.ID(), upstream, err)
 	}
-	id := p.ID() + "/" + upstream
-	model := domain.Model{ID: id, Provider: p.ID(), Upstream: upstream, Capabilities: caps, Local: local}
-	names := append([]string{id}, aliases...)
+	if err := model.Validate(); err != nil {
+		return fmt.Errorf("register %s/%s: %w", p.ID(), upstream, err)
+	}
+	names := append([]string{model.ID}, aliases...)
 	for i, name := range names {
 		if _, exists := r.models[name]; exists || slices.Contains(names[:i], name) || strings.TrimSpace(name) == "" {
 			return fmt.Errorf("invalid or duplicate model ID %q", name)

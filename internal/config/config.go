@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,18 @@ type Config struct {
 	// APIKey authenticates /v1 callers. Empty disables authentication, which
 	// Load allows only on a loopback address. Never log it.
 	APIKey string
+
+	// Each provider is enabled by its key, or for Ollama by naming models.
+	// Never log the keys.
+	OpenAIKey, AnthropicKey, GeminiKey string
+	Ollama                             Ollama
+}
+
+// Ollama configures an optional self-hosted server.
+type Ollama struct {
+	URL           string
+	Models        []string // Empty disables Ollama.
+	ContextWindow int
 }
 
 const minKeyLength = 32
@@ -28,6 +41,7 @@ func Load() (Config, error) {
 		LogLevel:        slog.LevelInfo,
 		RequestTimeout:  60 * time.Second,
 		ShutdownTimeout: 10 * time.Second,
+		Ollama:          Ollama{URL: "http://127.0.0.1:11434", ContextWindow: 4096},
 	}
 
 	if addr := os.Getenv("SWITCHYARD_ADDR"); addr != "" {
@@ -62,10 +76,67 @@ func Load() (Config, error) {
 		if !isLoopback(cfg.Addr) {
 			return Config{}, fmt.Errorf("SWITCHYARD_API_KEY is required unless SWITCHYARD_ADDR is a loopback address")
 		}
-	} else if len(cfg.APIKey) < minKeyLength || strings.ContainsFunc(cfg.APIKey, func(r rune) bool { return r <= ' ' || r > '~' }) {
+	} else if len(cfg.APIKey) < minKeyLength || !isToken(cfg.APIKey) {
 		return Config{}, fmt.Errorf("SWITCHYARD_API_KEY must be at least %d printable ASCII characters without spaces", minKeyLength)
 	}
+	for _, p := range []struct {
+		name   string
+		target *string
+	}{
+		{"SWITCHYARD_OPENAI_API_KEY", &cfg.OpenAIKey},
+		{"SWITCHYARD_ANTHROPIC_API_KEY", &cfg.AnthropicKey},
+		{"SWITCHYARD_GEMINI_API_KEY", &cfg.GeminiKey},
+	} {
+		*p.target = os.Getenv(p.name)
+		if !isToken(*p.target) {
+			return Config{}, fmt.Errorf("%s must be printable ASCII characters without spaces", p.name)
+		}
+		if *p.target != "" && cfg.APIKey == "" {
+			return Config{}, fmt.Errorf("SWITCHYARD_API_KEY is required with %s, so that only authorized callers can spend from that account", p.name)
+		}
+	}
+	if err := cfg.Ollama.load(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+func (o *Ollama) load() error {
+	if models := os.Getenv("SWITCHYARD_OLLAMA_MODELS"); models != "" {
+		for name := range strings.SplitSeq(models, ",") {
+			name = strings.TrimSpace(name)
+			if name == "" || !isToken(name) {
+				return fmt.Errorf("SWITCHYARD_OLLAMA_MODELS must be comma-separated model names")
+			}
+			// Ollama forwards these to its hosted service.
+			if _, tag, _ := strings.Cut(name, ":"); tag == "cloud" || strings.HasSuffix(tag, "-cloud") {
+				return fmt.Errorf("SWITCHYARD_OLLAMA_MODELS must not name Ollama cloud models")
+			}
+			o.Models = append(o.Models, name)
+		}
+	}
+	if value := os.Getenv("SWITCHYARD_OLLAMA_URL"); value != "" {
+		u, err := url.Parse(value)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("SWITCHYARD_OLLAMA_URL must be an http or https URL without credentials or a query")
+		}
+		if len(o.Models) == 0 {
+			return fmt.Errorf("SWITCHYARD_OLLAMA_MODELS is required with SWITCHYARD_OLLAMA_URL")
+		}
+		o.URL = value
+	}
+	if value := os.Getenv("SWITCHYARD_OLLAMA_CONTEXT_WINDOW"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 {
+			return fmt.Errorf("SWITCHYARD_OLLAMA_CONTEXT_WINDOW must be a positive number of tokens")
+		}
+		o.ContextWindow = n
+	}
+	return nil
+}
+
+func isToken(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return r <= ' ' || r > '~' })
 }
 
 func isLoopback(addr string) bool {

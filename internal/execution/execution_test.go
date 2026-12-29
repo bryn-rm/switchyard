@@ -32,7 +32,7 @@ func (p *stubProvider) Complete(ctx context.Context, r domain.Request) (*domain.
 func setup(t *testing.T) (*Executor, *stubProvider, *bytes.Buffer) {
 	t.Helper()
 	p, models, logs := &stubProvider{}, registry.New(), &bytes.Buffer{}
-	if err := models.Register(p, "chat", true, "auto"); err != nil {
+	if err := models.Register(p, "chat", "auto"); err != nil {
 		t.Fatal(err)
 	}
 	return New(models, slog.New(slog.NewJSONHandler(logs, nil))), p, logs
@@ -125,7 +125,7 @@ func TestFailureClassification(t *testing.T) {
 		log  string
 	}{
 		{"provider error", nil, limited, "", `"upstream_id":"up-1"`},
-		{"request error", nil, domain.ErrContextLength, "", `"error_kind":"request"`},
+		{"request error", nil, domain.ErrContextLength, "", `"error_kind":"request","error":"request exceeds`},
 		{"cancelled", nil, fmt.Errorf("get: %w", context.Canceled), "", `"error_kind":"cancelled"`},
 		{"deadline", nil, context.DeadlineExceeded, "", `"error_kind":"deadline"`},
 		{"unclassified", nil, errors.New("https://host/?key=sk-secret"), domain.UpstreamFailure, `"error_type":"*errors.errorString"`},

@@ -34,11 +34,17 @@ func FailureModels() []string { return slices.Sorted(maps.Keys(failures)) }
 
 func (Provider) ID() string { return "mock" }
 
-func (Provider) Capabilities(model string) (domain.Capabilities, error) {
-	if _, fails := failures[model]; model != "chat" && !fails {
-		return domain.Capabilities{}, domain.ErrModelNotFound
+func (Provider) Model(upstream string) (domain.Model, error) {
+	if _, fails := failures[upstream]; upstream != "chat" && !fails {
+		return domain.Model{}, domain.ErrModelNotFound
 	}
-	return domain.Capabilities{Text: true, ContextWindow: 4096, MaxOutputTokens: 1024}, nil
+	return domain.Model{
+		ID: "mock/" + upstream, Provider: "mock", Upstream: upstream,
+		Capabilities: domain.Capabilities{ContextWindow: 4096, MaxOutputTokens: 1024, Text: true, Temperature: true},
+		Deployment:   domain.Local,
+		DataPolicy:   domain.LocalOnly,
+		Prices:       domain.Free,
+	}, nil
 }
 
 func (Provider) Stream(context.Context, domain.Request) (providers.Stream, error) {
@@ -46,19 +52,11 @@ func (Provider) Stream(context.Context, domain.Request) (providers.Stream, error
 }
 
 func (p Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	caps, err := p.Capabilities(r.Model.Upstream)
+	model, err := providers.Check(ctx, p, r)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.Validate(); err != nil {
-		return nil, err
-	}
-	if err := caps.Check(r); err != nil {
-		return nil, err
-	}
+	caps := model.Capabilities
 
 	// One whitespace-delimited word counts as one mock token.
 	input := 0

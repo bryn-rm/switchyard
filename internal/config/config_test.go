@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,26 +17,39 @@ func clearEnv(t *testing.T) {
 	t.Setenv("SWITCHYARD_REQUEST_TIMEOUT", "")
 	t.Setenv("SWITCHYARD_SHUTDOWN_TIMEOUT", "")
 	t.Setenv("SWITCHYARD_API_KEY", "")
+	for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_URL", "OLLAMA_MODELS", "OLLAMA_CONTEXT_WINDOW"} {
+		t.Setenv("SWITCHYARD_"+name, "")
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
 	clearEnv(t)
 	got, err := Load()
-	want := Config{Addr: "127.0.0.1:8080", LogLevel: slog.LevelInfo, RequestTimeout: time.Minute, ShutdownTimeout: 10 * time.Second}
-	if err != nil || got != want {
+	want := Config{Addr: "127.0.0.1:8080", LogLevel: slog.LevelInfo, RequestTimeout: time.Minute, ShutdownTimeout: 10 * time.Second,
+		Ollama: Ollama{URL: "http://127.0.0.1:11434", ContextWindow: 4096}}
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, %v; want %+v, nil", got, err, want)
 	}
 }
 
 func TestLoadOverrides(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SWITCHYARD_OPENAI_API_KEY", "openai-test")
+	t.Setenv("SWITCHYARD_ANTHROPIC_API_KEY", "anthropic-test")
+	t.Setenv("SWITCHYARD_GEMINI_API_KEY", "gemini-test")
+	t.Setenv("SWITCHYARD_OLLAMA_URL", "https://ollama.internal:8443")
+	t.Setenv("SWITCHYARD_OLLAMA_MODELS", "qwen3:0.6b, llama3.2")
+	t.Setenv("SWITCHYARD_OLLAMA_CONTEXT_WINDOW", "8192")
 	t.Setenv("SWITCHYARD_ADDR", "0.0.0.0:9000")
 	t.Setenv("SWITCHYARD_LOG_LEVEL", "debug")
 	t.Setenv("SWITCHYARD_REQUEST_TIMEOUT", "5m")
 	t.Setenv("SWITCHYARD_SHUTDOWN_TIMEOUT", "250ms")
 	t.Setenv("SWITCHYARD_API_KEY", testKey)
 	got, err := Load()
-	want := Config{Addr: "0.0.0.0:9000", LogLevel: slog.LevelDebug, RequestTimeout: 5 * time.Minute, ShutdownTimeout: 250 * time.Millisecond, APIKey: testKey}
-	if err != nil || got != want {
+	want := Config{Addr: "0.0.0.0:9000", LogLevel: slog.LevelDebug, RequestTimeout: 5 * time.Minute, ShutdownTimeout: 250 * time.Millisecond, APIKey: testKey,
+		OpenAIKey: "openai-test", AnthropicKey: "anthropic-test", GeminiKey: "gemini-test",
+		Ollama: Ollama{URL: "https://ollama.internal:8443", Models: []string{"qwen3:0.6b", "llama3.2"}, ContextWindow: 8192}}
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, %v; want %+v, nil", got, err, want)
 	}
 }
@@ -43,11 +57,17 @@ func TestLoadOverrides(t *testing.T) {
 func TestLoadInvalid(t *testing.T) {
 	clearEnv(t)
 	for key, values := range map[string][]string{
-		"SWITCHYARD_ADDR":             {"localhost", ":http", ":65536"},
-		"SWITCHYARD_LOG_LEVEL":        {"verbose"},
-		"SWITCHYARD_REQUEST_TIMEOUT":  {"0", "-1s", "10"},
-		"SWITCHYARD_SHUTDOWN_TIMEOUT": {"0", "-1s", "10"},
-		"SWITCHYARD_API_KEY":          {"short", testKey + " ", testKey + "\n", testKey + "é"},
+		"SWITCHYARD_ADDR":                  {"localhost", ":http", ":65536"},
+		"SWITCHYARD_LOG_LEVEL":             {"verbose"},
+		"SWITCHYARD_REQUEST_TIMEOUT":       {"0", "-1s", "10"},
+		"SWITCHYARD_SHUTDOWN_TIMEOUT":      {"0", "-1s", "10"},
+		"SWITCHYARD_API_KEY":               {"short", testKey + " ", testKey + "\n", testKey + "é"},
+		"SWITCHYARD_OPENAI_API_KEY":        {"a b", "a\n"},
+		"SWITCHYARD_ANTHROPIC_API_KEY":     {"a b"},
+		"SWITCHYARD_GEMINI_API_KEY":        {"a b"},
+		"SWITCHYARD_OLLAMA_MODELS":         {",", "a,,b", "a b", "gpt-oss:cloud", "gpt-oss:120b-cloud"},
+		"SWITCHYARD_OLLAMA_URL":            {"127.0.0.1:11434", "ftp://host", "http://", "http://user:pw@host", "http://host?a=b", "http://host"},
+		"SWITCHYARD_OLLAMA_CONTEXT_WINDOW": {"0", "-1", "4k"},
 	} {
 		for _, value := range values {
 			t.Run(key+"="+value, func(t *testing.T) {
@@ -78,5 +98,24 @@ func TestKeyErrorHidesValue(t *testing.T) {
 	t.Setenv("SWITCHYARD_API_KEY", "hunter2")
 	if _, err := Load(); err == nil || strings.Contains(err.Error(), "hunter2") {
 		t.Fatal(err)
+	}
+}
+
+func TestProviderKeysNeedGatewayKey(t *testing.T) {
+	for _, name := range []string{"SWITCHYARD_OPENAI_API_KEY", "SWITCHYARD_ANTHROPIC_API_KEY", "SWITCHYARD_GEMINI_API_KEY"} {
+		clearEnv(t)
+		t.Setenv(name, "sk-hunter2")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("%s without a gateway key: %v", name, err)
+		}
+		t.Setenv("SWITCHYARD_API_KEY", testKey)
+		if _, err := Load(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	clearEnv(t)
+	t.Setenv("SWITCHYARD_OLLAMA_MODELS", "qwen3:0.6b")
+	if _, err := Load(); err != nil {
+		t.Errorf("Ollama alone: %v", err)
 	}
 }

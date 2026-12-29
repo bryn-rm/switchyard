@@ -2,8 +2,10 @@
 
 Switchyard is a provider-agnostic LLM inference gateway in development.
 The gateway serves HTTP health probes and a non-streaming, text-only subset
-of OpenAI chat completions through a deterministic local mock. It makes no
-external inference calls. Local PostgreSQL and Redis services are optional.
+of OpenAI chat completions. Requests go to OpenAI, Anthropic, Gemini, a
+self-hosted Ollama server or a deterministic local mock. Only the mock is
+enabled by default, and it makes no external calls. Local PostgreSQL and
+Redis services are optional.
 
 The [architecture overview](docs/architecture/README.md) maps the running
 gateway to the planned design and links the decision records. See the
@@ -41,7 +43,7 @@ curl -i http://127.0.0.1:8080/v1/chat/completions \
 
 `mock/chat` returns `Mock response` after a simulated 10 ms delay.
 `switchyard/auto` is a fixed alias for that model. `GET /v1/models` lists
-every model and alias. Use only synthetic input for now.
+every model and alias.
 
 These models simulate provider failures.
 
@@ -70,7 +72,58 @@ response can be sent back as history, including its null fields.
 
 An assistant message may contain `provider_data`, a Switchyard extension
 holding opaque provider state. Send it back unchanged with that message.
-The mock never returns it.
+The mock and Ollama never return it.
+
+## Providers
+
+Setting a provider's key enables it. Put these in the environment of the
+gateway only, together with a [gateway key](#authentication), which is then
+mandatory. Startup contacts no provider, so a wrong key or an unreachable
+service affects only requests for that provider.
+
+| Variable | Models |
+| --- | --- |
+| `SWITCHYARD_OPENAI_API_KEY` | `openai/gpt-6.3-astra`, `openai/gpt-6.2-sol`, `openai/gpt-6.1-terra`, `openai/gpt-6-luna` |
+| `SWITCHYARD_ANTHROPIC_API_KEY` | `anthropic/claude-fable-5-2`, `anthropic/claude-opus-5-6`, `anthropic/claude-sonnet-5-6`, `anthropic/claude-haiku-5-5` |
+| `SWITCHYARD_GEMINI_API_KEY` | `gemini/gemini-4-carbon`, `gemini/gemini-4-neon`, `gemini/gemini-helium`, `gemini/gemini-4-hydrogen` |
+| `SWITCHYARD_OLLAMA_MODELS` | `ollama/` followed by each name listed |
+
+The last one takes a comma-separated list of models that you have already
+pulled, and needs no key.
+
+```sh
+ollama pull qwen3:0.6b
+SWITCHYARD_OLLAMA_MODELS=qwen3:0.6b make run
+```
+
+`SWITCHYARD_OLLAMA_URL` changes the server from `http://127.0.0.1:11434`.
+`SWITCHYARD_OLLAMA_CONTEXT_WINDOW` (4096 tokens by default) applies to every
+listed model, and a larger one needs more memory. The gateway asks Ollama
+about the model before each prompt and refuses models that Ollama would
+forward to its hosted service. Use a recent Ollama release (0.40.25 was
+tested), since older ones may shorten long prompts silently.
+
+Prompts for hosted models leave your machine under your own agreement with
+that provider. Google may use content from the unpaid Gemini tier to improve
+its products, so use a paid project for anything private. That tier also
+has no access to `gemini-4-carbon` or `gemini-4-neon`, which return 429.
+
+Some differences between providers reach the client.
+
+- Only Ollama and the mock accept `temperature`. The hosted models reject or
+  ignore it, so the gateway returns 400.
+- Anthropic takes system or developer messages at the start, or between a
+  user message and the assistant's reply. Gemini takes them only at the start.
+  Other positions return 400.
+- Token limits include the model's reasoning, so a low limit can produce an
+  empty answer with finish reason `length`. OpenAI rejects limits below 16.
+  Without a limit, Anthropic requests use 16,000 tokens.
+- Reasoning can take longer than the default 60-second request timeout. Raise
+  `SWITCHYARD_REQUEST_TIMEOUT` for the larger models.
+
+A failed call is never retried. A rejected provider key or an exhausted
+account returns 502 `upstream_error`, and the attempt log line has the real
+`error_kind`.
 
 ## Authentication
 
@@ -90,8 +143,9 @@ curl -i http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $SWITCHYARD_AP
 ```
 
 OpenAI clients send their `api_key` this way. This single shared key is a
-stopgap until project keys arrive in Phase 5. Set it before forwarding the
-port or adding real provider credentials.
+stopgap until project keys arrive in Phase 5. The gateway also refuses to
+start with a provider key but no gateway key, since anyone who could reach
+the port could spend from that account. Set it before forwarding the port.
 
 ## Local infrastructure
 
@@ -147,6 +201,13 @@ can be cut off during shutdown, so raise that too if it matters.
 
 `make build` creates `bin/gateway`. Run `make fmt`, `make vet`, `make test`
 and `make race` before submitting changes. Race tests require cgo and a C compiler on Linux.
+
+### Live provider tests
+
+`make test` stays offline. To check the adapters against the real services,
+export the provider variables above and run `make test-live`. It sends three
+short requests to every model of every configured provider, **which costs
+money** with hosted ones. Providers without configuration are skipped.
 
 ### OpenAI SDK compatibility
 

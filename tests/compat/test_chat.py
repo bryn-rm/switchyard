@@ -20,13 +20,17 @@ def tool(name, **options):
     return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}, **options}}
 
 
-class ChatCompatibility(unittest.TestCase):
+class GatewayTest(unittest.TestCase):
+    """Runs one gateway for the tests of a subclass."""
+
+    settings = {}
+
     @classmethod
     def setUpClass(cls):
         binary = Path(__file__).resolve().parents[2] / "bin" / "gateway"
         cls.server = subprocess.Popen(
             [binary],
-            env={**os.environ, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info", "SWITCHYARD_API_KEY": API_KEY},
+            env={**os.environ, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info", "SWITCHYARD_API_KEY": API_KEY, **cls.settings},
             stderr=subprocess.PIPE,
             text=True,
         )
@@ -39,7 +43,7 @@ class ChatCompatibility(unittest.TestCase):
             base_url=cls.base_url,
             api_key=API_KEY,
             max_retries=0,
-            timeout=5,
+            timeout=20,  # The gateway retries before it reports a failure.
             http_client=httpx.Client(trust_env=False),
         )
         cls.addClassCleanup(cls.client.close)
@@ -67,6 +71,8 @@ class ChatCompatibility(unittest.TestCase):
             cls.server.wait()
             raise
 
+
+class ChatCompatibility(GatewayTest):
     def test_completion(self):
         create = self.client.chat.completions.create
         messages = [{"role": "user", "content": "two words"}]
@@ -188,7 +194,6 @@ class ChatCompatibility(unittest.TestCase):
             ("mock/error", {}, openai.InternalServerError, "provider_unavailable"),
             ("mock/timeout", {}, openai.InternalServerError, "timeout"),
             ("mock/malformed", {}, openai.InternalServerError, "upstream_error"),
-            ("mock/unauthorized", {}, openai.InternalServerError, "upstream_error"),
             ("mock/rejected", {}, openai.BadRequestError, "provider_rejected_request"),
             ("mock/rate-limit", {}, openai.RateLimitError, "rate_limit_exceeded"),
         ]:
@@ -201,6 +206,44 @@ class ChatCompatibility(unittest.TestCase):
                 self.assertTrue(caught.exception.request_id)
                 if model == "mock/rate-limit":
                     self.assertEqual(caught.exception.response.headers["retry-after"], "2")
+
+
+class Resilience(GatewayTest):
+    settings = {"SWITCHYARD_FALLBACKS": "resilient=mock/error,mock/chat;broken=mock/interrupted,mock/chat", "SWITCHYARD_MAX_ATTEMPTS": "2"}
+    messages = [{"role": "user", "content": "hello"}]
+
+    def test_fallback(self):
+        create = self.client.chat.completions.create
+        result = create(model="resilient", messages=self.messages)
+        self.assertEqual(result.model, "mock/chat")
+        failed = self.wait_for_log("attempt failed", request_id=result._request_id)
+        answered = self.wait_for_log("attempt completed", request_id=result._request_id)
+        self.assertEqual((failed["model"], failed["attempt"], failed["trigger"]), ("mock/error", 1, "initial"))
+        self.assertEqual((answered["model"], answered["attempt"], answered["trigger"]), ("mock/chat", 2, "fallback"))
+        self.assertNotEqual(failed["attempt_id"], answered["attempt_id"])
+
+        chunks = list(create(model="resilient", messages=self.messages, stream=True))
+        self.assertEqual({chunk.model for chunk in chunks}, {"mock/chat"})
+        self.assertEqual(chunks[-1].choices[0].finish_reason, "stop")
+
+    def test_no_fallback_after_output(self):
+        received = []
+        with self.assertRaises(openai.APIError) as caught:
+            for chunk in self.client.chat.completions.create(model="broken", messages=self.messages, stream=True):
+                received.append((chunk.model, chunk.choices[0].delta.content))
+        self.assertEqual(received, [("mock/interrupted", ""), ("mock/interrupted", "Mock ")])
+        self.assertEqual(caught.exception.code, "provider_unavailable")
+
+
+class RejectedKey(GatewayTest):
+    def test_provider_is_paused(self):
+        """A rejected key affects every model of its provider."""
+        for model in ["mock/unauthorized", "mock/chat"]:
+            with self.assertRaises(openai.InternalServerError) as caught:
+                self.client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hello"}])
+            self.assertEqual(caught.exception.code, "upstream_error")
+        self.assertGreater(int(caught.exception.response.headers["retry-after"]), 20)
+        self.wait_for_log("provider paused", provider="mock", error_kind="authentication")
 
 
 if __name__ == "__main__":

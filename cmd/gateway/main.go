@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -53,7 +55,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	srv := &http.Server{
 		Handler: api.NewHandler(api.Options{
 			Ready:          func() bool { return ctx.Err() == nil },
-			Completer:      execution.New(models, logger),
+			Completer:      execution.New(models, logger, execution.Options{MaxAttempts: cfg.MaxAttempts, AttemptTimeout: cfg.AttemptTimeout}),
 			Models:         models.Models,
 			Logger:         logger,
 			APIKey:         cfg.APIKey,
@@ -78,15 +80,12 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 func register(cfg config.Config) (*registry.Registry, error) {
 	models := registry.New()
 	simulated := mock.Provider{Latency: 10 * time.Millisecond}
-	if err := models.Register(simulated, "chat", "switchyard/auto"); err != nil {
-		return nil, err
-	}
 	type source struct {
 		provider providers.Provider
 		models   []string
 	}
 	sources := []source{
-		{simulated, mock.FailureModels()},
+		{simulated, append(mock.FailureModels(), "chat")},
 		{ollama.New(cfg.Ollama.URL, cfg.Ollama.Models, cfg.Ollama.ContextWindow), cfg.Ollama.Models},
 	}
 	if cfg.OpenAIKey != "" {
@@ -103,6 +102,13 @@ func register(cfg config.Config) (*registry.Registry, error) {
 			if err := models.Register(s.provider, model); err != nil {
 				return nil, err
 			}
+		}
+	}
+	chains := map[string][]string{"switchyard/auto": {"mock/chat"}}
+	maps.Copy(chains, cfg.Fallbacks)
+	for _, name := range slices.Sorted(maps.Keys(chains)) {
+		if err := models.Alias(name, chains[name]...); err != nil {
+			return nil, err
 		}
 	}
 	return models, nil

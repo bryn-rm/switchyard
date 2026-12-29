@@ -43,10 +43,10 @@ func (p *stubProvider) Complete(ctx context.Context, r domain.Request) (*domain.
 func setup(t *testing.T) (*Executor, *stubProvider, *bytes.Buffer) {
 	t.Helper()
 	p, models, logs := &stubProvider{}, registry.New(), &bytes.Buffer{}
-	if err := models.Register(p, "chat", "auto"); err != nil {
+	if err := errors.Join(models.Register(p, "chat"), models.Alias("auto", "mock/chat")); err != nil {
 		t.Fatal(err)
 	}
-	return New(models, slog.New(slog.NewJSONHandler(logs, nil))), p, logs
+	return New(models, slog.New(slog.NewJSONHandler(logs, nil)), Options{MaxAttempts: 1}), p, logs
 }
 
 func request() domain.Request {
@@ -149,6 +149,7 @@ func TestFailureClassification(t *testing.T) {
 		{"no response", nil, nil, domain.UpstreamFailure, `"error_kind":"upstream_error"`},
 	} {
 		logs.Reset()
+		e.health = newHealth(e.logger) // Earlier failures must not pause the model.
 		p.result = func() (*domain.Response, error) { return tc.resp, tc.err }
 		_, err := e.Complete(t.Context(), request())
 		var pe *domain.ProviderError
@@ -207,8 +208,12 @@ func TestStream(t *testing.T) {
 			e, p, logs := setup(t)
 			p.stream, p.result = tc.stream, func() (*domain.Response, error) { return nil, nil }
 			model, s, err := e.Stream(t.Context(), request())
-			if err != nil || model != "mock/chat" || !p.calls[0].Stream || p.calls[0].AttemptID == "" {
+			if !p.calls[0].Stream || p.calls[0].AttemptID == "" || err == nil && model != "mock/chat" {
 				t.Fatalf("got %q, %v", model, err)
+			}
+			refused := err != nil // Before the first event.
+			if refused != (name == "unclassified" || name == "out of order") {
+				t.Fatalf("refused: %v", err)
 			}
 			for n := 0; err == nil && n != tc.read; n++ {
 				_, err = s.Next()
@@ -217,12 +222,14 @@ func TestStream(t *testing.T) {
 			if tc.kind == "" && err != tc.err || tc.kind != "" && (!errors.As(err, &pe) || pe.Kind != tc.kind) {
 				t.Errorf("got %v", err)
 			}
-			if err != nil {
-				if _, again := s.Next(); again != err {
-					t.Errorf("then %v", again)
+			if !refused {
+				if err != nil {
+					if _, again := s.Next(); again != err {
+						t.Errorf("then %v", again)
+					}
 				}
+				s.Close()
 			}
-			s.Close()
 			got := logs.String()
 			if !strings.Contains(got, tc.log) || strings.Count(got, "\n") != 1 || !strings.Contains(got, `"stream":true`) || strings.Contains(got, "secret") {
 				t.Errorf("logs %s", got)

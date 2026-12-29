@@ -468,8 +468,10 @@ func failure(kind, upstreamID string) error {
 		pe.Kind, pe.Retryable = domain.RateLimited, true
 	case "timeout_error":
 		pe.Kind, pe.Retryable = domain.Timeout, true
-	case "authentication_error", "permission_error":
+	case "authentication_error":
 		pe.Kind = domain.AuthFailed
+	case "permission_error":
+		pe.Kind = domain.Forbidden
 	case "billing_error":
 		pe.Kind = domain.QuotaExhausted
 	case "invalid_request_error":

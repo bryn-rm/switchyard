@@ -23,9 +23,9 @@ the gateway and run Go tests with both services stopped.
 
 `POST /v1/chat/completions` passes through [authentication and request logging](../../internal/api/server.go),
 the [HTTP translator](../../internal/api/chat.go) and
-[execution](../../internal/execution/execution.go). Execution resolves the model in the
-[registry](../../internal/registry/registry.go) and makes one attempt through
-that model's [provider adapter](#provider-adapters). `GET /v1/models` lists the registry. The
+[execution](../../internal/execution/execution.go). Execution resolves the name in the
+[registry](../../internal/registry/registry.go) to one model or a chain of them. It makes
+one or more attempts through their [provider adapters](#provider-adapters). `GET /v1/models` lists the registry. The
 [domain](../../internal/domain/chat.go) has no transport dependencies.
 The gateway assigns request and attempt IDs separately, preserves the
 requested model and reports the resolved model. It logs one line per request
@@ -37,6 +37,14 @@ For a streamed answer, the [HTTP layer](../../internal/api/stream.go) pulls one
 [canonical event](../../internal/domain/stream.go) at a time through execution
 from the adapter and writes it before asking for the next. Execution checks
 the order of events and logs the attempt when the stream ends.
+
+### Recovery from failures
+
+The [attempt policy](../../internal/execution/policy.go) decides whether a failure leads to a
+retry, the next model of an alias or an error, within one deadline and one
+attempt limit. For a stream, this ends with the first event.
+[Circuit breakers](../../internal/execution/health.go) pause a model or provider that keeps
+failing. They live in this process and are lost on restart.
 
 ### Provider adapters
 
@@ -120,7 +128,12 @@ providers usable. [Live tests](../../internal/providers/live_test.go) are opt-in
 
 Every adapter streams canonical events and transports tool calls and results.
 The contract suite covers both, along with broken, abandoned and cancelled
-streams. Retries and fallback follow in Phase 4.
+streams.
+
+### Phase 4 implementation
+
+Execution retries, falls back along configured aliases and pauses failing
+models. Tests script the failures and run on simulated time.
 
 ## Architecture decision records
 
@@ -136,6 +149,7 @@ is the reference for which features have shipped.
 | [0005 · Opaque provider state](../adr/0005-opaque-provider-state.md) | Clients return provider reasoning unchanged through an API extension |
 | [0006 · Provider adapters](../adr/0006-provider-adapters.md) | Small HTTP adapters with a checked model catalog, and no provider SDKs |
 | [0007 · Streaming and tools](../adr/0007-streaming-and-tools.md) | Ordered events without read-ahead, and tool calls that are never executed |
+| [0008 · Retries and breakers](../adr/0008-retries-and-breakers.md) | Every fallback gets a chance, and failing models are paused |
 
 When a decision changes, add a numbered record with context, decision,
 alternatives and consequences. Link the superseding record from the old one

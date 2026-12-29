@@ -177,7 +177,7 @@ func TestRegister(t *testing.T) {
 			t.Errorf("%s is served without a provider key", name)
 		}
 	}
-	run := execution.New(models, slog.New(slog.DiscardHandler))
+	run := execution.New(models, slog.New(slog.DiscardHandler), execution.Options{MaxAttempts: 1})
 	complete := func(model string) error {
 		_, err := run.Complete(t.Context(), domain.Request{RequestedModel: model,
 			Messages: []domain.Message{{Role: domain.User, Content: []domain.ContentBlock{{Type: "text", Text: "Hello"}}}}})
@@ -191,13 +191,26 @@ func TestRegister(t *testing.T) {
 		t.Errorf("another provider while Ollama is absent: %v", err)
 	}
 
+	cfg.Fallbacks = map[string][]string{"fast": {"openai/gpt-6-luna", "mock/chat"}}
+	if _, err := register(cfg); err == nil || !strings.Contains(err.Error(), "gpt-6-luna") {
+		t.Errorf("fallback without its provider: %v", err)
+	}
+	cfg.Fallbacks["switchyard/auto"] = []string{"openai/gpt-6-luna", "anthropic/claude-haiku-5-5"}
+
 	cfg.OpenAIKey, cfg.AnthropicKey, cfg.GeminiKey = "a", "b", "c"
 	if models, err = register(cfg); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"openai/gpt-6-luna", "anthropic/claude-haiku-5-5", "gemini/gemini-helium", "ollama/qwen3:0.6b", "mock/chat"} {
-		if _, _, err := models.Resolve(name); err != nil {
+	for _, name := range []string{"openai/gpt-6-luna", "anthropic/claude-haiku-5-5", "gemini/gemini-helium", "ollama/qwen3:0.6b", "mock/chat", "fast"} {
+		if _, err := models.Resolve(name); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	if chain, err := models.Resolve("switchyard/auto"); err != nil || len(chain) != 2 {
+		t.Errorf("redefined default alias: %+v, %v", chain, err)
+	}
+	cfg.Fallbacks = map[string][]string{"private": {"ollama/qwen3:0.6b", "openai/gpt-6-luna"}}
+	if _, err := register(cfg); err == nil {
+		t.Error("local alias falls back to a hosted model")
 	}
 }

@@ -94,8 +94,10 @@ func transportError(ctx context.Context, err error, id string) error {
 func (c *Client) classify(resp *http.Response, body []byte, id string) error {
 	pe := &domain.ProviderError{Kind: domain.UpstreamFailure, UpstreamID: id}
 	switch s := resp.StatusCode; {
-	case s == http.StatusUnauthorized || s == http.StatusForbidden:
+	case s == http.StatusUnauthorized:
 		pe.Kind = domain.AuthFailed
+	case s == http.StatusForbidden:
+		pe.Kind = domain.Forbidden
 	case s == http.StatusPaymentRequired:
 		pe.Kind = domain.QuotaExhausted
 	case s == http.StatusNotFound:

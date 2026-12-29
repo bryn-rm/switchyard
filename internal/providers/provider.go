@@ -18,6 +18,12 @@ type Provider interface {
 	Stream(context.Context, domain.Request) (domain.Stream, error)
 }
 
+// Candidate is a model that may serve a request, with its provider.
+type Candidate struct {
+	Model    domain.Model
+	Provider Provider
+}
+
 // Check rejects a request that p cannot serve, before any upstream call. Every
 // adapter starts Complete and Stream with it, so that a caller cannot skip the checks.
 func Check(ctx context.Context, p Provider, r domain.Request) (domain.Model, error) {

@@ -16,6 +16,13 @@ type Config struct {
 	LogLevel        slog.Level
 	RequestTimeout  time.Duration
 	ShutdownTimeout time.Duration
+	// MaxAttempts limits the provider calls for one request.
+	MaxAttempts int
+	// AttemptTimeout bounds one call while a fallback model remains. Load
+	// limits it to half of RequestTimeout.
+	AttemptTimeout time.Duration
+	// Fallbacks maps an alias to its models in order of preference.
+	Fallbacks map[string][]string
 	// APIKey authenticates /v1 callers. Empty disables authentication, which
 	// Load allows only on a loopback address. Never log it.
 	APIKey string
@@ -33,7 +40,10 @@ type Ollama struct {
 	ContextWindow int
 }
 
-const minKeyLength = 32
+const (
+	minKeyLength = 32
+	maxAttempts  = 10
+)
 
 func Load() (Config, error) {
 	cfg := Config{
@@ -41,6 +51,8 @@ func Load() (Config, error) {
 		LogLevel:        slog.LevelInfo,
 		RequestTimeout:  60 * time.Second,
 		ShutdownTimeout: 10 * time.Second,
+		MaxAttempts:     3,
+		AttemptTimeout:  30 * time.Second,
 		Ollama:          Ollama{URL: "http://127.0.0.1:11434", ContextWindow: 4096},
 	}
 
@@ -62,6 +74,7 @@ func Load() (Config, error) {
 	for name, target := range map[string]*time.Duration{
 		"SWITCHYARD_REQUEST_TIMEOUT":  &cfg.RequestTimeout,
 		"SWITCHYARD_SHUTDOWN_TIMEOUT": &cfg.ShutdownTimeout,
+		"SWITCHYARD_ATTEMPT_TIMEOUT":  &cfg.AttemptTimeout,
 	} {
 		if value := os.Getenv(name); value != "" {
 			d, err := time.ParseDuration(value)
@@ -69,6 +82,25 @@ func Load() (Config, error) {
 				return Config{}, fmt.Errorf("%s must be a positive duration", name)
 			}
 			*target = d
+		}
+	}
+	// A longer one could never pass before the request's own deadline.
+	cfg.AttemptTimeout = min(cfg.AttemptTimeout, cfg.RequestTimeout/2)
+	if value := os.Getenv("SWITCHYARD_MAX_ATTEMPTS"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > maxAttempts {
+			return Config{}, fmt.Errorf("SWITCHYARD_MAX_ATTEMPTS must be from 1 to %d", maxAttempts)
+		}
+		cfg.MaxAttempts = n
+	}
+	var err error
+	if cfg.Fallbacks, err = parseFallbacks(os.Getenv("SWITCHYARD_FALLBACKS")); err != nil {
+		return Config{}, err
+	}
+	for name, models := range cfg.Fallbacks {
+		// One attempt turns recovery off, whatever the chains.
+		if cfg.MaxAttempts > 1 && len(models) > cfg.MaxAttempts {
+			return Config{}, fmt.Errorf("SWITCHYARD_FALLBACKS gives %q %d models, but SWITCHYARD_MAX_ATTEMPTS allows only %d calls", name, len(models), cfg.MaxAttempts)
 		}
 	}
 	cfg.APIKey = os.Getenv("SWITCHYARD_API_KEY")
@@ -99,6 +131,30 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// parseFallbacks reads chains such as "fast=a/x,b/y;smart=a/z". Whether the
+// models exist is known only after the providers are registered.
+func parseFallbacks(value string) (map[string][]string, error) {
+	if value == "" {
+		return nil, nil
+	}
+	chains := map[string][]string{}
+	for chain := range strings.SplitSeq(value, ";") {
+		name, models, _ := strings.Cut(chain, "=")
+		name = strings.TrimSpace(name)
+		if _, repeated := chains[name]; repeated {
+			return nil, fmt.Errorf("SWITCHYARD_FALLBACKS defines %q twice", name)
+		}
+		for model := range strings.SplitSeq(models, ",") {
+			model = strings.TrimSpace(model)
+			if name == "" || !isToken(name) || model == "" || !isToken(model) {
+				return nil, fmt.Errorf("SWITCHYARD_FALLBACKS must look like alias=provider/model,provider/model;alias=provider/model")
+			}
+			chains[name] = append(chains[name], model)
+		}
+	}
+	return chains, nil
 }
 
 func (o *Ollama) load() error {

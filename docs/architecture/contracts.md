@@ -3,9 +3,9 @@
 These requirements cover the [current and planned request paths](README.md).
 The gateway implements one text completion per request, streamed or not,
 with tool calls and a configurable execution deadline that starts once the
-body is read. The registry resolves an exact ID or static alias once. Retry,
-admission and settlement rules below apply once those capabilities are
-introduced.
+body is read. The registry resolves an exact ID or an alias with its chain of
+models once. The retry and fallback rules below apply today. Admission,
+budget and settlement rules apply once those capabilities are introduced.
 
 ## One request, multiple attempts
 
@@ -49,8 +49,8 @@ client errors can contain URLs, keys or prompts. Every adapter must pass the
 [contract suite](../../internal/providers/providertest/providertest.go) with offline fixtures.
 
 Provider errors distinguish rate limits, exhausted accounts, unavailability,
-timeouts, rejected credentials, rejected requests and other upstream
-failures. An exhausted account is never retryable, even when the provider
+timeouts, rejected credentials, forbidden models, rejected requests and other
+upstream failures. An exhausted account is never retryable, even when the provider
 reports it as status 429. Clients see rejected gateway credentials and
 exhausted accounts as a generic upstream failure. The attempt log records the
 real category. A model unknown to the provider is reported as not found.
@@ -82,18 +82,24 @@ Adapters must never write to an HTTP response writer.
 | Invalid request, denied access or no eligible model | Reject before inference. Keep validation, authorization and capability errors distinguishable. |
 | Shared admission required and Redis unavailable | Fail closed. Do not dispatch using a replica-local allowance. |
 | Budget required and reservation denied or unconfirmed | Stop before dispatch. Release any acquired concurrency permit. |
-| Connection failure, upstream 429, 5xx or attempt timeout | Consider a bounded retry with backoff and jitter only while time and attempts remain. |
+| Connection failure, upstream 429, 5xx or timeout | Retry with backoff and jitter while time and spare attempts remain, then use the next model. |
+| The attempt's own time limit passed | Use the next model. Do not repeat the slow one or count a failure against it. |
+| The answer ended for an unknown reason | Treat it as an upstream failure. Use the next model if nothing has been sent. |
+| The request does not suit one model, such as a prompt that its provider reports as too long | Use the next model without counting a failure against this one. |
+| Model or provider paused after failures | Skip it. If no other model is left, return the error that caused the pause. |
 | Provider credentials rejected, account exhausted or capability unavailable | Do not repeat the same failing configuration. Only consider an eligible, policy-authorized alternative. |
 | Client cancellation or exhausted request deadline | Cancel upstream work, stop retries and retain any outstanding accounting obligations. |
 | Output committed, then upstream failure | Terminate the response as failed. Never splice a second provider into the stream or send a second HTTP status. |
 
 The cancellation, deadline and response commitment rules take precedence
 over retryable errors. Committing HTTP headers counts even if the client
-has yet to receive a token.
+has yet to receive a token. Execution therefore returns a stream only once it
+has the first event.
 
 All attempts share the original deadline. Before every dispatch, recheck
 eligibility and available budget coverage. An explicit model stays fixed
-unless policy permits substitution. A private request stays on approved
+unless policy permits substitution. An alias is such a policy. None of its
+models may have a wider data policy than the first. A private request stays on approved
 local deployments even if every local model fails. Record the policy version
 and the reason for each selection or rejection.
 

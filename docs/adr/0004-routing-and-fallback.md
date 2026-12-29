@@ -26,4 +26,5 @@ choosing any healthy model could cross a privacy boundary. Central checks
 may reject a request despite available capacity elsewhere. They make that
 rejection explainable and prevent mixed-provider output within a stream.
 
+[ADR 0008](0008-retries-and-breakers.md) sets the retry order and limits.
 See the [failure and retry rules](../architecture/contracts.md#failure-and-retry-rules).

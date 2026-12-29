@@ -33,7 +33,7 @@ func TestStatusClassification(t *testing.T) {
 		400: {Kind: domain.Rejected},
 		401: {Kind: domain.AuthFailed},
 		402: {Kind: domain.QuotaExhausted},
-		403: {Kind: domain.AuthFailed},
+		403: {Kind: domain.Forbidden},
 		408: {Kind: domain.Timeout, Retryable: true, RetryAfter: 3 * time.Second},
 		413: {Kind: domain.Rejected},
 		429: {Kind: domain.RateLimited, Retryable: true, RetryAfter: 3 * time.Second},

@@ -42,8 +42,9 @@ curl -i http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 `mock/chat` returns `Mock response` after a simulated 10 ms delay.
-`switchyard/auto` is a fixed alias for that model. `GET /v1/models` lists
-every model and alias.
+`switchyard/auto` is an alias for that model unless you
+[define it differently](#retries-and-fallback). `GET /v1/models` lists every
+model and alias.
 
 These models simulate provider failures.
 
@@ -56,6 +57,10 @@ These models simulate provider failures.
 | `mock/unauthorized` | 502 | `upstream_error` |
 | `mock/rejected` | 400 | `provider_rejected_request` |
 | `mock/interrupted` | 503, or an error event after the first word of a stream | `provider_unavailable` |
+
+The gateway [retries](#retries-and-fallback) some of these first, so they take
+a few seconds. `mock/unauthorized` pauses all mock models for 30 seconds, as a
+rejected key would.
 
 Every `/v1` response, including errors, has a new `X-Request-ID`. The same
 value is `request_id` in the gateway's logs. Each request writes one `request`
@@ -170,11 +175,61 @@ Some differences between providers reach the client.
   empty answer with finish reason `length`. OpenAI rejects limits below 16.
   Without a limit, Anthropic requests use 16,000 tokens.
 - Reasoning can take longer than the default 60-second request timeout. Raise
-  `SWITCHYARD_REQUEST_TIMEOUT` for the larger models.
+  `SWITCHYARD_REQUEST_TIMEOUT` for the larger models. If an alias has
+  [fallbacks](#retries-and-fallback), raise `SWITCHYARD_ATTEMPT_TIMEOUT` too.
 
-A failed call is never retried. A rejected provider key or an exhausted
-account returns 502 `upstream_error`, and the attempt log line has the real
-`error_kind`.
+A rejected provider key or an exhausted account returns 502 `upstream_error`,
+and the attempt log line has the real `error_kind`.
+
+## Retries and fallback
+
+An alias can name several models in order of preference.
+
+```sh
+SWITCHYARD_FALLBACKS='demo=mock/error,mock/chat' make run
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"demo","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The `model` field of the response names the model that answered. Separate
+aliases with semicolons, as in
+`fast=openai/gpt-6-luna,anthropic/claude-haiku-5-5;smart=openai/gpt-6.3-astra`.
+An alias named `switchyard/auto` replaces the default one. The gateway refuses
+to start if a model is unknown or its provider is not configured. It also
+refuses an alias whose first model is local and a later one is not.
+
+- A request gets up to three provider calls. Each fallback keeps one, and
+  spare ones retry the same model after connection failures, status 429, 5xx
+  and timeouts. A model that you request by its ID is never replaced.
+- While a fallback remains, a call has 30 seconds to answer, or to start
+  streaming. It gets less if the remaining models would run out of time.
+  Reasoning counts as silence, so set `SWITCHYARD_ATTEMPT_TIMEOUT` above the
+  time that your slowest preferred model needs.
+- Nothing is retried once a stream has started, or if the provider rejects
+  the request as invalid.
+- A model that lacks a requested feature is passed over. A prompt that is too
+  long moves on to the next model only from OpenAI and the mock. The other
+  providers report it like any invalid request, which is not tried elsewhere.
+- Five failures in a row pause a model for 30 seconds. Then one request tries
+  it again. A rejected key or an exhausted account pauses the whole provider
+  at once. A request for a paused model fails immediately, with
+  `Retry-After`. A call that was only cut off to try a fallback does not
+  count as a failure.
+- An alias can have at most as many models as `SWITCHYARD_MAX_ATTEMPTS`,
+  unless that is 1.
+
+A call that timed out can still be billed, so a recovered request can cost
+more than one answer. Set `SWITCHYARD_MAX_ATTEMPTS=1` to turn retries and
+fallback after a failure off. OpenAI's SDKs also retry on their own, twice by
+default. Consider `max_retries=0` in the client.
+
+Each attempt line in the log has its number, its `trigger` (`initial`,
+`retry` or `fallback`) and what it came `after`. Pauses and recoveries are
+logged too.
 
 ## Authentication
 
@@ -247,6 +302,9 @@ and positive Go durations. The default address binds to loopback only.
 `SWITCHYARD_REQUEST_TIMEOUT` (60s by default) bounds inference after the
 request body arrives. A longer completion than `SWITCHYARD_SHUTDOWN_TIMEOUT`
 can be cut off during shutdown, so raise that too if it matters.
+`SWITCHYARD_MAX_ATTEMPTS` (3 by default, at most 10) and
+`SWITCHYARD_ATTEMPT_TIMEOUT` (30s, and at most half of the request timeout)
+control [recovery](#retries-and-fallback).
 
 ## Development
 

@@ -32,6 +32,8 @@ const (
 	Timeout     ErrorKind = "timeout"
 	// AuthFailed means the provider rejected the gateway's credentials.
 	AuthFailed ErrorKind = "authentication"
+	// Forbidden means the credentials are valid but may not use this model.
+	Forbidden ErrorKind = "forbidden"
 	// QuotaExhausted means the gateway's provider account is out of credit or
 	// over a spending limit. Waiting does not help, unlike RateLimited.
 	QuotaExhausted ErrorKind = "quota_exhausted"

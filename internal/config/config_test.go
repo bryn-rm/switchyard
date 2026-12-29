@@ -17,6 +17,9 @@ func clearEnv(t *testing.T) {
 	t.Setenv("SWITCHYARD_REQUEST_TIMEOUT", "")
 	t.Setenv("SWITCHYARD_SHUTDOWN_TIMEOUT", "")
 	t.Setenv("SWITCHYARD_API_KEY", "")
+	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "")
+	t.Setenv("SWITCHYARD_ATTEMPT_TIMEOUT", "")
+	t.Setenv("SWITCHYARD_FALLBACKS", "")
 	for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_URL", "OLLAMA_MODELS", "OLLAMA_CONTEXT_WINDOW"} {
 		t.Setenv("SWITCHYARD_"+name, "")
 	}
@@ -26,6 +29,7 @@ func TestLoadDefaults(t *testing.T) {
 	clearEnv(t)
 	got, err := Load()
 	want := Config{Addr: "127.0.0.1:8080", LogLevel: slog.LevelInfo, RequestTimeout: time.Minute, ShutdownTimeout: 10 * time.Second,
+		MaxAttempts: 3, AttemptTimeout: 30 * time.Second,
 		Ollama: Ollama{URL: "http://127.0.0.1:11434", ContextWindow: 4096}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load() = %+v, %v; want %+v, nil", got, err, want)
@@ -45,8 +49,12 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv("SWITCHYARD_REQUEST_TIMEOUT", "5m")
 	t.Setenv("SWITCHYARD_SHUTDOWN_TIMEOUT", "250ms")
 	t.Setenv("SWITCHYARD_API_KEY", testKey)
+	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "10")
+	t.Setenv("SWITCHYARD_ATTEMPT_TIMEOUT", "5s")
+	t.Setenv("SWITCHYARD_FALLBACKS", "fast=a/x:1, b/y; one=a/x")
 	got, err := Load()
 	want := Config{Addr: "0.0.0.0:9000", LogLevel: slog.LevelDebug, RequestTimeout: 5 * time.Minute, ShutdownTimeout: 250 * time.Millisecond, APIKey: testKey,
+		MaxAttempts: 10, AttemptTimeout: 5 * time.Second, Fallbacks: map[string][]string{"fast": {"a/x:1", "b/y"}, "one": {"a/x"}},
 		OpenAIKey: "openai-test", AnthropicKey: "anthropic-test", GeminiKey: "gemini-test",
 		Ollama: Ollama{URL: "https://ollama.internal:8443", Models: []string{"qwen3:0.6b", "llama3.2"}, ContextWindow: 8192}}
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -61,6 +69,9 @@ func TestLoadInvalid(t *testing.T) {
 		"SWITCHYARD_LOG_LEVEL":             {"verbose"},
 		"SWITCHYARD_REQUEST_TIMEOUT":       {"0", "-1s", "10"},
 		"SWITCHYARD_SHUTDOWN_TIMEOUT":      {"0", "-1s", "10"},
+		"SWITCHYARD_ATTEMPT_TIMEOUT":       {"0", "10"},
+		"SWITCHYARD_MAX_ATTEMPTS":          {"0", "-1", "11", "many"},
+		"SWITCHYARD_FALLBACKS":             {"a", "=a/x", "a=", "a=b/x,", "a=b/x;", "a b=c/x", "a=b x", "a=b/x;a=c/y", "a=b/1,b/2,b/3,b/4"},
 		"SWITCHYARD_API_KEY":               {"short", testKey + " ", testKey + "\n", testKey + "é"},
 		"SWITCHYARD_OPENAI_API_KEY":        {"a b", "a\n"},
 		"SWITCHYARD_ANTHROPIC_API_KEY":     {"a b"},
@@ -117,5 +128,19 @@ func TestProviderKeysNeedGatewayKey(t *testing.T) {
 	t.Setenv("SWITCHYARD_OLLAMA_MODELS", "qwen3:0.6b")
 	if _, err := Load(); err != nil {
 		t.Errorf("Ollama alone: %v", err)
+	}
+}
+
+func TestRecoverySettings(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("SWITCHYARD_REQUEST_TIMEOUT", "20s")
+	t.Setenv("SWITCHYARD_FALLBACKS", "a=b/1,b/2,b/3,b/4")
+	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "4")
+	if cfg, err := Load(); err != nil || cfg.AttemptTimeout != 10*time.Second {
+		t.Errorf("attempt timeout %v, %v", cfg.AttemptTimeout, err)
+	}
+	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "1") // Turns recovery off.
+	if _, err := Load(); err != nil {
+		t.Error(err)
 	}
 }

@@ -2,6 +2,7 @@ package ollama
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
@@ -40,11 +41,141 @@ func TestContract(t *testing.T) {
 		providertest.Unauthorized: {Status: 401},
 		providertest.Rejected:     {Status: 400, Body: tooLong},
 		providertest.Hang:         {Hang: true},
+		providertest.CallsTools:   {Body: `{"message":{"role":"assistant","content":"","thinking":"Hmm","tool_calls":[` + parisCall + `,` + romeCall + `]},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":9}`},
 	}
-	providertest.Run(t, func(t *testing.T, s providertest.Scenario) (providers.Provider, string) {
+	fixture := func(t *testing.T, s providertest.Scenario) (providers.Provider, string) {
 		p, _ := serve(t, providertest.Reply{Body: show}, replies[s])
 		return p, model
+	}
+	providertest.Run(t, fixture)
+
+	replies[providertest.Success] = providertest.Reply{Body: textStart + chunk(`"content":" there"`) + last}
+	replies[providertest.Truncated] = providertest.Reply{Body: truncated}
+	replies[providertest.Malformed] = providertest.Reply{Body: textStart + `{"message":` + "\n"}
+	replies[providertest.CutShort] = providertest.Reply{Body: textStart}
+	replies[providertest.Hang] = providertest.Reply{Body: textStart, Hang: true}
+	replies[providertest.CallsTools] = providertest.Reply{Body: toolStream}
+	providertest.RunStream(t, fixture)
+}
+
+const (
+	parisCall = `{"id":"call_1","function":{"index":0,"name":"get_weather","arguments":{"city":"Paris"}}}`
+	romeCall  = `{"id":"call_2","function":{"index":1,"name":"get_weather","arguments":{"city":"Rome"}}}`
+	last      = `{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":9}`
+)
+
+func chunk(fields string) string {
+	return `{"message":{"role":"assistant",` + fields + `},"done":false}` + "\n"
+}
+
+var (
+	textStart  = chunk(`"content":"","thinking":"Hmm"`) + chunk(`"content":"Hello"`)
+	toolStream = chunk(`"content":"","thinking":"Hm"`) + chunk(`"content":"","thinking":"m"`) +
+		chunk(`"content":"","tool_calls":[`+parisCall+`]`) + chunk(`"content":"","tool_calls":[`+romeCall+`]`) + last
+)
+
+func collect(t *testing.T, body string) (domain.Message, *domain.Finish, error) {
+	t.Helper()
+	p, _ := serve(t, providertest.Reply{Body: show}, providertest.Reply{Body: body})
+	s, err := p.Stream(t.Context(), providertest.ToolRequest(t, p, model))
+	if err != nil {
+		return domain.Message{}, nil, err
+	}
+	return providertest.Collect(t, s)
+}
+
+// Reasoning is returned only beside tool calls, where Ollama wants it back.
+func TestStreamedState(t *testing.T) {
+	m, _, err := collect(t, toolStream)
+	if err != nil || m.ProviderData == nil || string(m.ProviderData.Data) != `{"thinking":"Hmm"}` {
+		t.Errorf("tools: %+v, %v", m, err)
+	}
+	m, _, err = collect(t, textStart+last)
+	if err != nil || m.ProviderData != nil {
+		t.Errorf("text: %+v, %v", m, err)
+	}
+	m, _, err = collect(t, chunk(`"tool_calls":[{"function":{"name":"get_time"}}]`)+last)
+	if err != nil || m.ToolCalls[0].ID == "" || m.ToolCalls[0].Arguments != "{}" {
+		t.Errorf("call without ID and arguments: %+v, %v", m, err)
+	}
+}
+
+func TestStreamFailures(t *testing.T) {
+	stream := func(t *testing.T, reply providertest.Reply) error {
+		_, _, err := collect(t, reply.Body)
+		return err
+	}
+	malformed := &domain.ProviderError{Kind: domain.UpstreamFailure}
+	body := func(line string) providertest.Reply { return providertest.Reply{Body: textStart + line + "\n"} }
+	providertest.Failures(t, stream, map[string]struct {
+		Reply providertest.Reply
+		Want  error
+	}{
+		"error":             {body(`{"error":"model runner has stopped"}`), &domain.ProviderError{Kind: domain.Unavailable, Retryable: true}},
+		"answered remotely": {body(`{"remote_host":"https://ollama.com:443","message":{"role":"assistant","content":"a"}}`), malformed},
+		"unnamed call":      {body(chunk(`"tool_calls":[{}]`)), malformed},
+		"too much state":    {body(strings.Repeat(chunk(`"content":"`+strings.Repeat("a", 1<<20)+`"`), 17)), malformed},
+		"argument type":     {body(chunk(`"tool_calls":[{"function":{"name":"f","arguments":[]}}]`)), malformed},
 	})
+}
+
+func TestToolRequest(t *testing.T) {
+	p, server := serve(t, providertest.Reply{Body: show}, providertest.Reply{Body: toolStream})
+	r := providertest.ToolRequest(t, p, model)
+	content := func(text string) []domain.ContentBlock { return providertest.Message("", text).Content }
+	r.Messages = []domain.Message{
+		providertest.Message(domain.User, "One"),
+		{Role: domain.Assistant, ProviderData: &domain.ProviderData{Provider: "ollama", Data: []byte(`{"thinking":"Hmm"}`)},
+			ToolCalls: []domain.ToolCall{{ID: "a", Name: "get_weather", Arguments: `{"city":"Oslo"}`}, {ID: "b", Name: "get_time"}}},
+		{Role: domain.Tool, ToolCallID: "b", Content: content("noon")},
+		{Role: domain.Tool, ToolCallID: "a", Content: content("")},
+	}
+	want := providertest.JSON(t, `{"model":"qwen3:0.6b","stream":true,"truncate":false,"shift":false,"options":{"num_ctx":4096},"messages":[
+		{"role":"user","content":"One"},
+		{"role":"assistant","content":"","thinking":"Hmm","tool_calls":[
+			{"id":"a","function":{"index":0,"name":"get_weather","arguments":{"city":"Oslo"}}},
+			{"id":"b","function":{"index":1,"name":"get_time","arguments":{}}}]},
+		{"role":"tool","tool_name":"get_time","tool_call_id":"b","content":"noon"},
+		{"role":"tool","tool_name":"get_weather","tool_call_id":"a","content":""}],
+		"tools":[
+		{"type":"function","function":{"name":"get_weather","description":"Current weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+		{"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}]}`)
+	for i, mode := range []domain.ToolMode{domain.ToolsAuto, domain.ToolsNone} {
+		r.ToolChoice.Mode = mode
+		s, err := p.Stream(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if mode == domain.ToolsNone {
+			delete(want, "tools")
+		}
+		if got := server.Received()[2*i+1].Body; !reflect.DeepEqual(got, want) {
+			t.Errorf("got %+v\nwant %+v", got, want)
+		}
+	}
+
+	r.Messages[1].ToolCalls[0].Arguments = `{`
+	if _, err := p.Stream(t.Context(), r); err != domain.ErrToolArguments {
+		t.Errorf("broken arguments: %v", err)
+	}
+	r.Messages[1].ToolCalls[0].Arguments, r.Messages[1].ProviderData.Data = "", []byte(`{"images":[]}`)
+	if _, err := p.Stream(t.Context(), r); err != domain.ErrMessages {
+		t.Errorf("foreign state: %v", err)
+	}
+}
+
+// Only the server knows whether a model can use tools.
+func TestModelWithoutTools(t *testing.T) {
+	p, server := serve(t, providertest.Reply{Body: `{"capabilities":["completion"]}`}, providertest.Reply{Body: success})
+	r := providertest.ToolRequest(t, p, model)
+	if _, err := p.Stream(t.Context(), r); err != domain.ErrUnsupported || len(server.Received()) != 1 {
+		t.Errorf("tools: %v after %d requests", err, len(server.Received()))
+	}
+	r.ToolChoice.Mode = domain.ToolsNone
+	if _, err := p.Complete(t.Context(), r); err != nil {
+		t.Errorf("tools turned off: %v", err)
+	}
 }
 
 func TestRequest(t *testing.T) {

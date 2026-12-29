@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"time"
@@ -29,49 +30,152 @@ func New(models Resolver, logger *slog.Logger) *Executor {
 
 // Complete resolves the model once and makes one attempt, without fallback.
 func (e *Executor) Complete(ctx context.Context, req domain.Request) (*domain.Response, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := req.Validate(); err != nil {
-		return nil, err
-	}
 	if req.Stream {
 		return nil, domain.ErrUnsupported
 	}
-	model, provider, err := e.models.Resolve(req.RequestedModel)
+	req, provider, err := e.prepare(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if err := model.Capabilities.Check(req); err != nil {
-		return nil, err
-	}
-	req.Model = model
-	req.AttemptID = rand.Text()
-	req.Messages = ownProviderData(req.Messages, model.Provider)
-
-	start := time.Now()
+	a := e.start(ctx, req)
 	resp, err := provider.Complete(ctx, req)
-	attrs := []slog.Attr{
-		slog.String("request_id", req.RequestID),
-		slog.String("attempt_id", req.AttemptID),
-		slog.String("provider", model.Provider),
-		slog.String("model", model.ID),
-		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
-	}
 	if err == nil && resp == nil {
 		err = &domain.ProviderError{Kind: domain.UpstreamFailure}
 	}
 	if err != nil {
-		var detail []slog.Attr
-		err, detail = classify(err)
-		e.logger.LogAttrs(ctx, slog.LevelWarn, "attempt failed", append(attrs, detail...)...)
-		return nil, err
+		return nil, a.fail(err)
 	}
-	if u := resp.Usage; u.Source != domain.UsageUnknown {
-		attrs = append(attrs, slog.Int("input_tokens", u.Input), slog.Int("output_tokens", u.Output))
-	}
-	e.logger.LogAttrs(ctx, slog.LevelInfo, "attempt completed", attrs...)
+	a.complete(resp.Usage)
 	return resp, nil
+}
+
+// Stream is Complete for a streamed answer. It also returns the resolved model
+// ID, which the client sees before the outcome is known.
+func (e *Executor) Stream(ctx context.Context, req domain.Request) (string, domain.Stream, error) {
+	req.Stream = true
+	req, provider, err := e.prepare(ctx, req)
+	if err != nil {
+		return "", nil, err
+	}
+	a := e.start(ctx, req)
+	upstream, err := provider.Stream(ctx, req)
+	if err == nil && upstream == nil {
+		err = &domain.ProviderError{Kind: domain.UpstreamFailure}
+	}
+	if err != nil {
+		return "", nil, a.fail(err)
+	}
+	return req.Model.ID, &stream{Stream: upstream, attempt: a}, nil
+}
+
+func (e *Executor) prepare(ctx context.Context, req domain.Request) (domain.Request, providers.Provider, error) {
+	if err := ctx.Err(); err != nil {
+		return req, nil, err
+	}
+	if err := req.Validate(); err != nil {
+		return req, nil, err
+	}
+	model, provider, err := e.models.Resolve(req.RequestedModel)
+	if err != nil {
+		return req, nil, err
+	}
+	if err := model.Capabilities.Check(req); err != nil {
+		return req, nil, err
+	}
+	req.Model = model
+	req.AttemptID = rand.Text()
+	req.Messages = ownProviderData(req.Messages, model.Provider)
+	return req, provider, nil
+}
+
+// attempt writes one log line for one provider call.
+type attempt struct {
+	ctx    context.Context
+	logger *slog.Logger
+	start  time.Time
+	attrs  []slog.Attr
+}
+
+func (e *Executor) start(ctx context.Context, req domain.Request) *attempt {
+	return &attempt{ctx: ctx, logger: e.logger, start: time.Now(), attrs: []slog.Attr{
+		slog.String("request_id", req.RequestID),
+		slog.String("attempt_id", req.AttemptID),
+		slog.String("provider", req.Model.Provider),
+		slog.String("model", req.Model.ID),
+		slog.Bool("stream", req.Stream),
+	}}
+}
+
+func (a *attempt) log(level slog.Level, message string, attrs ...slog.Attr) {
+	a.attrs = append(a.attrs, slog.Int64("duration_ms", time.Since(a.start).Milliseconds()))
+	a.logger.LogAttrs(a.ctx, level, message, append(a.attrs, attrs...)...)
+}
+
+func (a *attempt) complete(u domain.Usage) {
+	if u.Source == domain.UsageUnknown {
+		a.log(slog.LevelInfo, "attempt completed")
+		return
+	}
+	a.log(slog.LevelInfo, "attempt completed", slog.Int("input_tokens", u.Input), slog.Int("output_tokens", u.Output))
+}
+
+func (a *attempt) fail(err error) error {
+	err, attrs := classify(err)
+	a.log(slog.LevelWarn, "attempt failed", attrs...)
+	return err
+}
+
+// stream checks a provider's events and logs the attempt when it ends.
+type stream struct {
+	domain.Stream
+	attempt *attempt
+	check   domain.StreamCheck
+	begun   bool
+	ended   bool
+	err     error
+}
+
+func (s *stream) Next() (domain.StreamEvent, error) {
+	if s.err != nil {
+		return domain.StreamEvent{}, s.err
+	}
+	event, err := s.Stream.Next()
+	if s.check.Next(event, err) != nil {
+		err = &domain.ProviderError{Kind: domain.UpstreamFailure}
+	}
+	if err == io.EOF {
+		s.err = err
+		return domain.StreamEvent{}, err
+	}
+	if err != nil {
+		if s.err = err; !s.ended { // The outcome is logged only once.
+			s.ended = true
+			s.err = s.attempt.fail(err)
+		}
+		return domain.StreamEvent{}, s.err
+	}
+	if !s.begun {
+		s.begun = true
+		s.attempt.attrs = append(s.attempt.attrs, slog.Int64("first_event_ms", time.Since(s.attempt.start).Milliseconds()))
+	}
+	if event.Finish != nil && !s.ended {
+		s.ended = true
+		s.attempt.complete(event.Finish.Usage)
+	}
+	return event, nil
+}
+
+// Close logs a stream that its reader gave up on.
+func (s *stream) Close() error {
+	if !s.ended {
+		s.ended = true
+		err := s.attempt.ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		s.attempt.fail(err)
+	}
+	return s.Stream.Close()
 }
 
 // ownProviderData drops opaque state belonging to other providers. It copies

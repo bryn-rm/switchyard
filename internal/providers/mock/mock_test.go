@@ -22,7 +22,11 @@ func TestContract(t *testing.T) {
 		providertest.Unauthorized: "unauthorized",
 		providertest.Rejected:     "rejected",
 	}
-	providertest.Run(t, func(t *testing.T, s providertest.Scenario) (providers.Provider, string) {
+	streaming := false
+	fixture := func(t *testing.T, s providertest.Scenario) (providers.Provider, string) {
+		if s == providertest.Hang && streaming {
+			return slowStart{}, "chat"
+		}
 		if s == providertest.Hang {
 			return Provider{Latency: time.Hour}, "chat"
 		}
@@ -30,7 +34,55 @@ func TestContract(t *testing.T) {
 			return Provider{}, model
 		}
 		return Provider{}, "chat"
-	})
+	}
+	providertest.Run(t, fixture)
+	streaming, models[providertest.CutShort] = true, "interrupted"
+	providertest.RunStream(t, fixture)
+}
+
+// slowStart sends the first event at once and the others after an hour.
+type slowStart struct{ Provider }
+
+func (p slowStart) Stream(ctx context.Context, r domain.Request) (domain.Stream, error) {
+	s, err := p.Provider.Stream(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	return &slowStream{Stream: s}, nil
+}
+
+type slowStream struct {
+	domain.Stream
+	begun bool
+}
+
+func (s *slowStream) Next() (domain.StreamEvent, error) {
+	if s.begun {
+		s.Stream.(*stream).latency = time.Hour
+	}
+	s.begun = true
+	return s.Stream.Next()
+}
+
+func TestToolChoice(t *testing.T) {
+	p := Provider{}
+	for name, tc := range map[string]struct {
+		change func(*domain.Request)
+		want   int
+	}{
+		"auto":     {func(*domain.Request) {}, 2},
+		"none":     {func(r *domain.Request) { r.ToolChoice.Mode = domain.ToolsNone }, 0},
+		"named":    {func(r *domain.Request) { r.ToolChoice = domain.ToolChoice{Mode: domain.ToolNamed, Name: "get_time"} }, 1},
+		"serial":   {func(r *domain.Request) { r.SerialTools = true }, 1},
+		"answered": {func(r *domain.Request) { r.Messages = append(r.Messages, providertest.Message(domain.Assistant, "a")) }, 0},
+	} {
+		r := providertest.ToolRequest(t, p, "chat")
+		tc.change(&r)
+		resp, err := p.Complete(t.Context(), r)
+		if err != nil || len(resp.Choices[0].Message.ToolCalls) != tc.want {
+			t.Errorf("%s: %+v, %v", name, resp, err)
+		}
+	}
 }
 
 func request() domain.Request {

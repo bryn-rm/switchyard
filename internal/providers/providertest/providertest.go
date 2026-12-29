@@ -25,7 +25,12 @@ const (
 	Malformed    Scenario = "malformed"
 	Unauthorized Scenario = "unauthorized"
 	Rejected     Scenario = "rejected"
-	Hang         Scenario = "hang" // Never answers.
+	Hang         Scenario = "hang" // Never answers. A stream first sends some text.
+
+	// Calls Tool twice, for the requests made by ToolRequest.
+	CallsTools Scenario = "tool calls"
+	// Only for streams. The connection closes after some text.
+	CutShort Scenario = "cut short"
 )
 
 // RetryAfter is the delay a RateLimited fixture must report.
@@ -34,6 +39,15 @@ const RetryAfter = 2 * time.Second
 // Fixture returns a provider reproducing the scenario and the upstream model
 // ID to call. Register cleanup with t.
 type Fixture func(t *testing.T, s Scenario) (providers.Provider, string)
+
+var failures = map[Scenario]domain.ProviderError{
+	RateLimited:  {Kind: domain.RateLimited, Retryable: true, RetryAfter: RetryAfter},
+	Unavailable:  {Kind: domain.Unavailable, Retryable: true},
+	Timeout:      {Kind: domain.Timeout, Retryable: true},
+	Malformed:    {Kind: domain.UpstreamFailure},
+	Unauthorized: {Kind: domain.AuthFailed},
+	Rejected:     {Kind: domain.Rejected},
+}
 
 // Run checks the non-streaming provider contract.
 func Run(t *testing.T, fixture Fixture) {
@@ -78,14 +92,21 @@ func Run(t *testing.T, fixture Fixture) {
 		})
 	}
 
-	for scenario, want := range map[Scenario]domain.ProviderError{
-		RateLimited:  {Kind: domain.RateLimited, Retryable: true, RetryAfter: RetryAfter},
-		Unavailable:  {Kind: domain.Unavailable, Retryable: true},
-		Timeout:      {Kind: domain.Timeout, Retryable: true},
-		Malformed:    {Kind: domain.UpstreamFailure},
-		Unauthorized: {Kind: domain.AuthFailed},
-		Rejected:     {Kind: domain.Rejected},
-	} {
+	t.Run(string(CallsTools), func(t *testing.T) {
+		p, model := fixture(t, CallsTools)
+		r := ToolRequest(t, p, model)
+		resp, err := p.Complete(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkToolCalls(t, resp.Choices[0].Message, resp.Choices[0].FinishReason)
+		answerTools(&r, resp.Choices[0].Message)
+		if _, err := p.Complete(t.Context(), r); err != nil {
+			t.Errorf("returning the results: %v", err)
+		}
+	})
+
+	for scenario, want := range failures {
 		t.Run(string(scenario), func(t *testing.T) {
 			p, model := fixture(t, scenario)
 			resp, err := p.Complete(t.Context(), Request(t, p, model))
@@ -112,6 +133,13 @@ func Run(t *testing.T, fixture Fixture) {
 			warm.Temperature = new(float64)
 			if _, err := p.Complete(t.Context(), warm); !errors.Is(err, domain.ErrNoTemperature) {
 				t.Errorf("temperature: %v", err)
+			}
+		}
+		if !req.Model.Capabilities.ForcedTools {
+			forced := ToolRequest(t, p, model)
+			forced.ToolChoice.Mode = domain.ToolsRequired
+			if _, err := p.Complete(t.Context(), forced); !errors.Is(err, domain.ErrUnsupported) {
+				t.Errorf("forced tools: %v", err)
 			}
 		}
 		if !req.Model.Capabilities.Tools {

@@ -1,8 +1,8 @@
 # Switchyard
 
 Switchyard is a provider-agnostic LLM inference gateway in development.
-The gateway serves HTTP health probes and a non-streaming, text-only subset
-of OpenAI chat completions. Requests go to OpenAI, Anthropic, Gemini, a
+The gateway serves HTTP health probes and a subset of OpenAI chat
+completions with text, streaming and tool calls. Requests go to OpenAI, Anthropic, Gemini, a
 self-hosted Ollama server or a deterministic local mock. Only the mock is
 enabled by default, and it makes no external calls. Local PostgreSQL and
 Redis services are optional.
@@ -55,6 +55,7 @@ These models simulate provider failures.
 | `mock/malformed` | 502 | `upstream_error` |
 | `mock/unauthorized` | 502 | `upstream_error` |
 | `mock/rejected` | 400 | `provider_rejected_request` |
+| `mock/interrupted` | 503, or an error event after the first word of a stream | `provider_unavailable` |
 
 Every `/v1` response, including errors, has a new `X-Request-ID`. The same
 value is `request_id` in the gateway's logs. Each request writes one `request`
@@ -66,13 +67,63 @@ strings or arrays of text blocks, `temperature` from 0 to 2, and either
 `max_tokens` or `max_completion_tokens` from 1 to 1024. A limit of 1 returns
 `Mock` with finish reason `length`. The context limit is 4096 mock tokens
 and the request body limit is 1 MiB. Requests must use
-`Content-Type: application/json`. Streaming, tools, images, multiple choices
-and unrecognized fields are rejected. An assistant message from an earlier
+`Content-Type: application/json`. Images, multiple choices and unrecognized
+fields are rejected. An assistant message from an earlier
 response can be sent back as history, including its null fields.
 
 An assistant message may contain `provider_data`, a Switchyard extension
 holding opaque provider state. Send it back unchanged with that message.
-The mock and Ollama never return it.
+The mock never returns it.
+
+### Streaming
+
+Set `"stream": true` to receive server-sent events.
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock/chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+A complete answer ends with `data: [DONE]`. If something fails after output
+has started, the last event holds an `error` object instead, which OpenAI's
+SDKs raise as an exception. Treat a stream without `[DONE]` as incomplete.
+`"stream_options": {"include_usage": true}` adds token counts in a last chunk
+without choices. `provider_data` arrives whole in the delta that has the
+finish reason.
+
+`SWITCHYARD_REQUEST_TIMEOUT` covers the whole stream. A client that reads
+nothing for about 10 seconds is disconnected.
+
+### Tools
+
+Send function definitions in `tools`. The gateway passes on the model's calls
+and your results but never runs a tool or checks arguments against the
+schema. Validate them yourself, since a model can produce invalid JSON. Run
+calls only when the finish reason is `tool_calls`. After any other reason, such
+as `length`, a call may be cut short even if its arguments look complete.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mock/chat","messages":[{"role":"user","content":"Hello"}],
+       "tools":[{"type":"function","function":{"name":"lookup"}}]}'
+```
+
+The mock calls every offered tool when the last message is from the user.
+Return the assistant message, then one `tool` message for each call. Models
+differ in how closely they can be directed. An unsupported option returns 400.
+
+| Models | `tool_choice` `required` or a named function | `strict` | `parallel_tool_calls: false` |
+| --- | --- | --- | --- |
+| OpenAI, `anthropic/claude-haiku-5-5` | Yes | Yes | Yes |
+| Other Anthropic models | No | Yes | Yes |
+| Gemini | Yes | No | No |
+| Ollama | No | No | No |
+| Mock | Yes | No | Yes |
+
+An Ollama model must itself support tools. Otherwise a request with tools
+returns 400.
 
 ## Providers
 
@@ -205,9 +256,9 @@ and `make race` before submitting changes. Race tests require cgo and a C compil
 ### Live provider tests
 
 `make test` stays offline. To check the adapters against the real services,
-export the provider variables above and run `make test-live`. It sends three
-short requests to every model of every configured provider, **which costs
-money** with hosted ones. Providers without configuration are skipped.
+export the provider variables above and run `make test-live`. It sends up to
+eight short requests to every model of every configured provider, **which
+costs money** with hosted ones. Providers without configuration are skipped.
 
 ### OpenAI SDK compatibility
 

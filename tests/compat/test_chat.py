@@ -16,6 +16,10 @@ import openai
 API_KEY = "test-only-key-" + "0" * 32
 
 
+def tool(name, **options):
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}, **options}}
+
+
 class ChatCompatibility(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -98,6 +102,70 @@ class ChatCompatibility(unittest.TestCase):
                 result = create(model="mock/chat", messages=[user, previous, user])
                 self.assertEqual(result.usage.prompt_tokens, 4)
 
+    def test_streaming(self):
+        messages = [{"role": "user", "content": "two words"}]
+        with self.client.chat.completions.create(
+            model="switchyard/auto", messages=messages, stream=True, stream_options={"include_usage": True}
+        ) as stream:
+            chunks = list(stream)
+        *answer, usage = chunks
+        self.assertEqual({chunk.model for chunk in chunks}, {"mock/chat"})
+        self.assertEqual(len({chunk.id for chunk in chunks}), 1)
+        self.assertEqual(answer[0].choices[0].delta.role, "assistant")
+        self.assertEqual([c.choices[0].delta.content for c in answer], ["", "Mock ", "response", None])
+        self.assertEqual([c.choices[0].finish_reason for c in answer], [None, None, None, "stop"])
+        self.assertEqual(usage.choices, [])
+        self.assertEqual(usage.usage.total_tokens, 4)
+        request_id = usage.id.removeprefix("chatcmpl-")
+        self.wait_for_log("attempt completed", request_id=request_id, stream=True)
+        self.wait_for_log("request", request_id=request_id, status=200)
+
+    def test_interrupted_stream(self):
+        stream = self.client.chat.completions.create(
+            model="mock/interrupted", messages=[{"role": "user", "content": "hello"}], stream=True
+        )
+        received = []
+        with self.assertRaises(openai.APIError) as caught:
+            for chunk in stream:
+                received.append(chunk.choices[0].delta.content)
+        self.assertEqual(received, ["", "Mock "])
+        self.assertEqual(caught.exception.code, "provider_unavailable")
+
+    def test_tools(self):
+        completions = self.client.chat.completions
+        options = {"model": "mock/chat", "tools": [tool("first"), tool("second")]}
+
+        def unary(messages):
+            return completions.create(messages=messages, **options).choices[0]
+
+        def streamed(messages):
+            with completions.stream(messages=messages, **options) as stream:
+                return stream.get_final_completion().choices[0]
+
+        for ask in [unary, streamed]:
+            with self.subTest(ask=ask.__name__):
+                messages = [{"role": "user", "content": "hello"}]
+                choice = ask(messages)
+                self.assertEqual(choice.finish_reason, "tool_calls")
+                self.assertIsNone(choice.message.content)
+                calls = choice.message.tool_calls
+                self.assertEqual([call.function.name for call in calls], ["first", "second"])
+                self.assertEqual(len({call.id for call in calls}), 2)
+                for previous in [choice.message, choice.message.model_dump(), choice.message.model_dump(exclude_none=True)]:
+                    results = []
+                    for call in calls:
+                        self.assertEqual(json.loads(call.function.arguments), {"mock": "argument"})
+                        results.append({"role": "tool", "tool_call_id": call.id, "content": "done"})
+                    answer = ask([*messages, previous, *results])
+                    self.assertEqual(answer.finish_reason, "stop")
+                    self.assertEqual(answer.message.content, "Mock response")
+
+        named = completions.create(
+            messages=[{"role": "user", "content": "hello"}], parallel_tool_calls=False,
+            tool_choice={"type": "function", "function": {"name": "second"}}, **options
+        )
+        self.assertEqual([c.function.name for c in named.choices[0].message.tool_calls], ["second"])
+
     def test_models(self):
         models = {model.id: model.owned_by for model in self.client.models.list()}
         self.assertEqual(models["mock/chat"], "mock")
@@ -113,7 +181,10 @@ class ChatCompatibility(unittest.TestCase):
             ("unknown", {}, openai.NotFoundError, "model_not_found"),
             ("mock/chat", {"temperature": -1}, openai.BadRequestError, "invalid_request"),
             ("mock/chat", {"max_tokens": 1025}, openai.BadRequestError, "invalid_request"),
-            ("mock/chat", {"stream": True}, openai.BadRequestError, "unsupported_feature"),
+            ("mock/chat", {"n": 2}, openai.BadRequestError, "unsupported_feature"),
+            ("mock/chat", {"tools": [tool("f", strict=True)]}, openai.BadRequestError, "unsupported_feature"),
+            ("mock/chat", {"tool_choice": "required"}, openai.BadRequestError, "invalid_request"),
+            ("mock/rate-limit", {"stream": True}, openai.RateLimitError, "rate_limit_exceeded"),
             ("mock/error", {}, openai.InternalServerError, "provider_unavailable"),
             ("mock/timeout", {}, openai.InternalServerError, "timeout"),
             ("mock/malformed", {}, openai.InternalServerError, "upstream_error"),

@@ -41,13 +41,30 @@ func TestModelValidation(t *testing.T) {
 }
 
 func TestCapabilities(t *testing.T) {
-	full := Capabilities{ContextWindow: 100, MaxOutputTokens: 10, Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true, Temperature: true}
+	full := Capabilities{ContextWindow: 100, MaxOutputTokens: 10, Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true, Temperature: true,
+		ForcedTools: true, StrictTools: true, SerialTools: true}
 	if got := full.Only(full); got != full {
 		t.Errorf("dropped a shared feature: %+v", got)
 	}
 	text := full.Only(Capabilities{Text: true})
 	if text != (Capabilities{ContextWindow: 100, MaxOutputTokens: 10, Text: true}) {
 		t.Errorf("kept an unshared feature: %+v", text)
+	}
+
+	plainTools := full
+	plainTools.ForcedTools, plainTools.StrictTools, plainTools.SerialTools = false, false, false
+	for name, r := range map[string]Request{
+		"required": {ToolChoice: ToolChoice{Mode: ToolsRequired}},
+		"named":    {ToolChoice: ToolChoice{ToolNamed, "f"}},
+		"strict":   {Tools: []ToolDefinition{{Name: "f", Strict: true}}},
+		"serial":   {SerialTools: true},
+	} {
+		if plainTools.Check(r) != ErrUnsupported || full.Check(r) != nil {
+			t.Errorf("%s: %v, %v", name, plainTools.Check(r), full.Check(r))
+		}
+	}
+	if err := plainTools.Check(Request{Tools: []ToolDefinition{{Name: "f"}}, ToolChoice: ToolChoice{Mode: ToolsNone}}); err != nil {
+		t.Errorf("optional tools: %v", err)
 	}
 
 	limit := func(n int) *int { return &n }

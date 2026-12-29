@@ -25,6 +25,10 @@ func (f completeFunc) Complete(ctx context.Context, req domain.Request) (*domain
 	return f(ctx, req)
 }
 
+func (completeFunc) Stream(context.Context, domain.Request) (string, domain.Stream, error) {
+	return "", nil, domain.ErrUnsupported
+}
+
 const path = "/v1/chat/completions"
 const valid = `{"model":"test","messages":[{"role":"user","content":"hello"}]}`
 
@@ -99,8 +103,15 @@ func TestInvalidWireInput(t *testing.T) {
 		{"POST", valid + valid, json, 400, "invalid_request"},
 		{"POST", `{"model":"test","other":123}`, json, 400, "invalid_request"},
 		{"POST", `{"max_tokens":1,"max_completion_tokens":2}`, json, 400, "invalid_request"},
-		{"POST", `{"stream":true}`, json, 400, "unsupported_feature"},
-		{"POST", `{"tools":[]}`, json, 400, "unsupported_feature"},
+		{"POST", `{"stream_options":{"include_usage":true}}`, json, 400, "invalid_request"},
+		{"POST", `{"stream":true,"stream_options":{"other":true}}`, json, 400, "invalid_request"},
+		{"POST", `{"tools":[{"type":"custom","custom":{"name":"f"}}]}`, json, 400, "unsupported_feature"},
+		{"POST", `{"tools":[{"type":"function"}]}`, json, 400, "invalid_request"},
+		{"POST", `{"tools":[{"type":"function","function":{"name":"f","other":1}}]}`, json, 400, "invalid_request"},
+		{"POST", `{"tool_choice":"sometimes"}`, json, 400, "invalid_request"},
+		{"POST", `{"tool_choice":3}`, json, 400, "invalid_request"},
+		{"POST", `{"tool_choice":{"type":"function","name":"f"}}`, json, 400, "invalid_request"},
+		{"POST", `{"tool_choice":{"type":"allowed_tools","allowed_tools":{}}}`, json, 400, "unsupported_feature"},
 		{"POST", `{"n":2}`, json, 400, "unsupported_feature"},
 		{"POST", user(`12`), json, 400, "invalid_request"},
 		{"POST", user(`["a"]`), json, 400, "invalid_request"},
@@ -109,7 +120,8 @@ func TestInvalidWireInput(t *testing.T) {
 		{"POST", user(`[{"type":"text","text":"a","other":1}]`), json, 400, "invalid_request"},
 		{"POST", user(`[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]`), json, 400, "unsupported_feature"},
 		{"POST", `{"messages":[{"role":"assistant","content":"a","refusal":"no"}]}`, json, 400, "unsupported_feature"},
-		{"POST", `{"messages":[{"role":"assistant","content":"a","tool_calls":[{"id":"a"}]}]}`, json, 400, "unsupported_feature"},
+		{"POST", `{"messages":[{"role":"assistant","content":"a","tool_calls":[{"id":"a","type":"custom"}]}]}`, json, 400, "unsupported_feature"},
+		{"POST", `{"messages":[{"role":"user","content":"a","name":"n"}]}`, json, 400, "unsupported_feature"},
 	} {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, path, strings.NewReader(tc.body))
@@ -204,6 +216,7 @@ func TestInvalidCompletion(t *testing.T) {
 		badData,
 		badUsage,
 		{Model: "test"},
+		{Model: "test", Choices: []domain.Choice{{Message: domain.Message{Role: domain.Assistant}, FinishReason: domain.ToolCalls}}},
 		{Model: "test", Choices: []domain.Choice{{Message: domain.Message{Role: domain.User}, FinishReason: domain.Stop}}},
 		{Model: "test", Choices: []domain.Choice{{Message: domain.Message{Role: domain.Assistant}, FinishReason: domain.Unknown}}},
 		{Model: "test", Choices: []domain.Choice{{Message: domain.Message{Role: domain.Assistant, Content: []domain.ContentBlock{{Type: "image"}}}, FinishReason: domain.Stop}}},
@@ -253,7 +266,7 @@ func TestSlowRequestsGetResponses(t *testing.T) {
 				return nil, ctx.Err()
 			})
 			o.RequestTimeout = 200 * time.Millisecond
-			srv := httptest.NewUnstartedServer(server{Options: o, uploadTimeout: 600 * time.Millisecond}.routes())
+			srv := httptest.NewUnstartedServer(server{Options: o, uploadTimeout: 600 * time.Millisecond, writeTimeout: writeTimeout}.routes())
 			srv.Config.ReadTimeout, srv.Config.WriteTimeout = 200*time.Millisecond, 200*time.Millisecond
 			srv.Start()
 			defer srv.Close()

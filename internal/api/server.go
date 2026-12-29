@@ -18,6 +18,8 @@ import (
 
 type Completer interface {
 	Complete(context.Context, domain.Request) (*domain.Response, error)
+	// Stream also returns the resolved model ID.
+	Stream(context.Context, domain.Request) (string, domain.Stream, error)
 }
 
 type Options struct {
@@ -33,11 +35,11 @@ type Options struct {
 
 type server struct {
 	Options
-	uploadTimeout time.Duration
+	uploadTimeout, writeTimeout time.Duration
 }
 
 func NewHandler(o Options) http.Handler {
-	return server{Options: o, uploadTimeout: uploadTimeout}.routes()
+	return server{Options: o, uploadTimeout: uploadTimeout, writeTimeout: writeTimeout}.routes()
 }
 
 func (s server) routes() http.Handler {
@@ -51,6 +53,9 @@ func (s server) routes() http.Handler {
 	return mux
 }
 
+// codeAborted is only logged. It marks a handler that panicked.
+const codeAborted = "aborted"
+
 // exchange is one API request and the outcome recorded in its log line.
 type exchange struct {
 	http.ResponseWriter
@@ -58,6 +63,7 @@ type exchange struct {
 	status         int
 	code           string // Public error code.
 	internal       error  // Unexpected gateway error, never sent to the client.
+	interrupted    bool   // Failed after a 200 status, other than by the client leaving.
 	requestedModel string
 }
 
@@ -105,8 +111,8 @@ func (s server) authorized(r *http.Request) bool {
 func (s server) log(r *http.Request, x *exchange, elapsed time.Duration) {
 	level := slog.LevelInfo
 	if x.status == 0 { // The handler panicked. net/http logs the panic itself.
-		level, x.code = slog.LevelError, "aborted"
-	} else if x.status >= 500 {
+		level, x.code = slog.LevelError, codeAborted
+	} else if x.status >= 500 || x.interrupted {
 		level = slog.LevelError
 	}
 	attrs := []slog.Attr{

@@ -1,14 +1,19 @@
 package upstream
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
@@ -188,4 +193,161 @@ func TestSplitSystem(t *testing.T) {
 	if system, rest := SplitSystem([]domain.Message{late}); len(system) != 1 || len(rest) != 0 {
 		t.Errorf("only instructions: %v, %v", system, rest)
 	}
+}
+
+// open starts a stream that repeats each upstream value as text.
+func open(t *testing.T, format Format, handler http.HandlerFunc) *Stream {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	s, err := NewClient(nil, "", nil).Open(t.Context(), server.URL, struct{}{}, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s.Decode(func(data []byte) ([]domain.StreamEvent, error) {
+		if string(data) == "END" {
+			return []domain.StreamEvent{{Finish: &domain.Finish{Reason: domain.Stop}}, {Text: "after the end"}}, nil
+		}
+		return TextEvent(string(data)), nil
+	}, nil)
+}
+
+func texts(s *Stream) ([]string, error) {
+	var got []string
+	for {
+		e, err := s.Next()
+		if err != nil {
+			return got, err
+		}
+		if e.Finish == nil {
+			got = append(got, e.Text)
+		}
+	}
+}
+
+func TestStreamFormats(t *testing.T) {
+	cut := &domain.ProviderError{Kind: domain.Unavailable, Retryable: true}
+	for name, tc := range map[string]struct {
+		format Format
+		body   string
+		want   []string
+		err    error
+	}{
+		"events":           {SSE, ": hello\n\nevent: a\ndata: 1\nid: 7\n\ndata:2\n\n\n\ndata: END\n\ndata: 3\n\n", []string{"1", "2"}, io.EOF},
+		"carriage returns": {SSE, "data: 1\r\n\r\ndata: END\r\n\r\n", []string{"1"}, io.EOF},
+		"several lines":    {SSE, "data: 1\ndata: 2\n\ndata: END\n\n", []string{"1\n2"}, io.EOF},
+		"unfinished event": {SSE, "data: 1\n\ndata: END\n", []string{"1"}, cut},
+		"unfinished line":  {SSE, "data: 1\n\ndata: EN", []string{"1"}, cut},
+		"lines":            {Lines, "1\n\n2\r\nEND", []string{"1", "2"}, io.EOF},
+		"no end":           {Lines, "1\n", []string{"1"}, cut},
+		"empty":            {SSE, "", nil, cut},
+	} {
+		s := open(t, tc.format, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tc.body) })
+		got, err := texts(s)
+		if !reflect.DeepEqual(got, tc.want) || !reflect.DeepEqual(err, tc.err) {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+		if _, again := s.Next(); again != err {
+			t.Errorf("%s: then %v", name, again)
+		}
+	}
+}
+
+// One event is limited, however it is divided, but the whole stream is not.
+func TestEventLimit(t *testing.T) {
+	line := "data: " + strings.Repeat("a", 60) + "\n"
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"long stream":    {strings.Repeat(line+"\n", 100) + "data: END\n\n", true},
+		"long line":      {"data: " + strings.Repeat("a", 10_000), false},
+		"many lines":     {strings.Repeat(line, 100) + "\n", false},
+		"long other one": {": " + strings.Repeat("a", 10_000) + "\n\ndata: END\n\n", false},
+	} {
+		s := open(t, SSE, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tc.body) })
+		s.max = 100
+		_, err := texts(s)
+		var pe *domain.ProviderError
+		if tc.ok != (err == io.EOF) || !tc.ok && (!errors.As(err, &pe) || pe.Kind != domain.UpstreamFailure || pe.Retryable) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The provider must feel a slow reader instead of filling the gateway.
+func TestBackpressure(t *testing.T) {
+	var sent atomic.Int64
+	const total = 64 << 20
+	event := []byte("data: " + strings.Repeat("a", 32<<10) + "\n\n")
+	stopped := make(chan struct{})
+	s := open(t, SSE, func(w http.ResponseWriter, r *http.Request) {
+		defer close(stopped)
+		for sent.Load() < total {
+			n, err := w.Write(event)
+			if err != nil {
+				return
+			}
+			sent.Add(int64(n))
+		}
+	})
+	if _, err := s.Next(); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the socket buffers are full.
+	for before := int64(-1); before != sent.Load(); time.Sleep(100 * time.Millisecond) {
+		before = sent.Load()
+	}
+	if n := sent.Load(); n >= total/2 {
+		t.Errorf("accepted %d bytes for one event", n)
+	}
+	s.Close()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider still sending after Close")
+	}
+}
+
+func TestDroppedStream(t *testing.T) {
+	s := open(t, SSE, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	got, err := texts(s)
+	var pe *domain.ProviderError
+	if len(got) != 1 || !errors.As(err, &pe) || pe.Kind != domain.Unavailable || !pe.Retryable {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// However a body is divided, an SSE reader returns the same data or an error,
+// and never more than the limit.
+func FuzzRead(f *testing.F) {
+	f.Add([]byte("data: {}\n\n"))
+	f.Add([]byte("event: a\r\ndata: 1\r\ndata: 2\r\n\r\n: x\n"))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		for _, format := range []Format{SSE, Lines} {
+			read := func(r io.Reader) (out []string, err error) {
+				s := &Stream{ctx: t.Context(), reader: bufio.NewReaderSize(r, 16), format: format, max: 64}
+				for {
+					data, err := s.read()
+					if err != nil {
+						return out, err
+					}
+					if len(data) == 0 || len(data) > 64 {
+						t.Fatalf("read %d bytes", len(data))
+					}
+					out = append(out, string(data))
+				}
+			}
+			whole, err1 := read(bytes.NewReader(body))
+			pieces, err2 := read(iotest.OneByteReader(bytes.NewReader(body)))
+			if !reflect.DeepEqual(whole, pieces) || !reflect.DeepEqual(err1, err2) {
+				t.Fatalf("got %q, %v and %q, %v", whole, err1, pieces, err2)
+			}
+		}
+	})
 }

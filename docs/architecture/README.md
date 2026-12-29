@@ -33,19 +33,24 @@ and one per attempt, joined by request ID. An optional static key protects
 `/v1` and is mandatory off loopback or with any provider key. See the
 [supported request subset](../../README.md#try-a-chat-completion).
 
+For a streamed answer, the [HTTP layer](../../internal/api/stream.go) pulls one
+[canonical event](../../internal/domain/stream.go) at a time through execution
+from the adapter and writes it before asking for the next. Execution checks
+the order of events and logs the attempt when the stream ends.
+
 ### Provider adapters
 
 | Adapter | Upstream API | Enabled by |
 | --- | --- | --- |
 | [OpenAI](../../internal/providers/openai/openai.go) | Responses | API key |
 | [Anthropic](../../internal/providers/anthropic/anthropic.go) | Messages | API key |
-| [Gemini](../../internal/providers/gemini/gemini.go) | `generateContent` | API key |
+| [Gemini](../../internal/providers/gemini/gemini.go) | `generateContent`, `streamGenerateContent` | API key |
 | [Ollama](../../internal/providers/ollama/ollama.go) | Native chat | List of models |
 | [Mock](../../internal/providers/mock/mock.go) | None | Always |
 
 The HTTP adapters share a [client](../../internal/providers/upstream/upstream.go) that makes
-one bounded JSON exchange, follows no redirects and turns failures into domain
-errors. Each hosted adapter has a catalog of models with limits, features,
+one bounded JSON exchange or reads a [stream of events](../../internal/providers/upstream/stream.go),
+follows no redirects and turns failures into domain errors. Each hosted adapter has a catalog of models with limits, features,
 prices, deployment and data policy. The registry validates that metadata at
 startup without contacting anyone. Prices and data policy are recorded for
 routing and accounting, which do not exist yet.
@@ -53,8 +58,8 @@ routing and accounting, which do not exist yet.
 ## Target architecture
 
 The following diagram shows the eventual request path. Project authentication,
-distributed admission, dynamic routing, accounting, streaming and the
-management API are future work.
+distributed admission, dynamic routing, accounting and the management API are
+future work.
 
 ```text
 Client
@@ -109,8 +114,13 @@ the authenticated project.
 
 OpenAI (**2A**), Anthropic (**2B**), Gemini (**2C**) and optional Ollama
 (**2D**) complete text requests. An absent Ollama installation leaves other
-providers usable. [Live tests](../../internal/providers/live_test.go) are opt-in. Streaming and
-tools follow in Phase 3. vLLM is deferred.
+providers usable. [Live tests](../../internal/providers/live_test.go) are opt-in. vLLM is deferred.
+
+### Phase 3 implementation
+
+Every adapter streams canonical events and transports tool calls and results.
+The contract suite covers both, along with broken, abandoned and cancelled
+streams. Retries and fallback follow in Phase 4.
 
 ## Architecture decision records
 
@@ -125,6 +135,7 @@ is the reference for which features have shipped.
 | [0004 · Routing and fallback](../adr/0004-routing-and-fallback.md) | Every attempt must satisfy project policy and respect committed output |
 | [0005 · Opaque provider state](../adr/0005-opaque-provider-state.md) | Clients return provider reasoning unchanged through an API extension |
 | [0006 · Provider adapters](../adr/0006-provider-adapters.md) | Small HTTP adapters with a checked model catalog, and no provider SDKs |
+| [0007 · Streaming and tools](../adr/0007-streaming-and-tools.md) | Ordered events without read-ahead, and tool calls that are never executed |
 
 When a decision changes, add a numbered record with context, decision,
 alternatives and consequences. Link the superseding record from the old one

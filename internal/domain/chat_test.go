@@ -21,7 +21,7 @@ func TestRequestValidation(t *testing.T) {
 			r.Messages = append(r.Messages, Message{Role: Assistant, Content: []ContentBlock{{Type: "text"}}})
 		}, nil},
 		{"empty tool result", func(r *Request) {
-			r.Messages = append(r.Messages, Message{Role: Tool, ToolCallID: "a", Content: []ContentBlock{{Type: "text"}}})
+			r.Messages = append(r.Messages, Message{Role: Assistant, ToolCalls: []ToolCall{{ID: "a", Name: "f"}}}, Message{Role: Tool, ToolCallID: "a", Content: []ContentBlock{{Type: "text"}}})
 		}, nil},
 		{"assistant without content", func(r *Request) { r.Messages[0] = Message{Role: Assistant} }, ErrMessages},
 		{"provider data", func(r *Request) {
@@ -34,9 +34,6 @@ func TestRequestValidation(t *testing.T) {
 		{"image", func(r *Request) { r.Messages[0].Content[0].Type = "image" }, ErrUnsupported},
 		{"tool without id", func(r *Request) { r.Messages[0].Role = Tool }, ErrMessages},
 		{"user call", func(r *Request) { r.Messages[0].ToolCalls = []ToolCall{{ID: "a", Name: "tool"}} }, ErrMessages},
-		{"assistant call", func(r *Request) {
-			r.Messages[0] = Message{Role: Assistant, ToolCalls: []ToolCall{{ID: "a", Name: "tool"}}}
-		}, nil},
 		{"tool name", func(r *Request) { r.Tools = []ToolDefinition{{}} }, ErrTools},
 		{"temperature", func(r *Request) { v := 2.1; r.Temperature = &v }, ErrTemperature},
 		{"output", func(r *Request) { r.MaxTokens = new(int) }, ErrMaxTokens},

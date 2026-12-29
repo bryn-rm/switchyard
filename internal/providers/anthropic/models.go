@@ -15,6 +15,7 @@ const priceVersion = "anthropic-2026-12-23"
 var features = domain.Capabilities{
 	ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 	Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true,
+	StrictTools: true, SerialTools: true,
 }
 
 var prices = map[string]domain.Price{
@@ -28,6 +29,9 @@ var prices = map[string]domain.Price{
 	},
 }
 
+// forcedTools names the models that accept a required or named tool.
+var forcedTools = map[string]bool{"claude-haiku-5-5": true}
+
 // Models lists the supported upstream IDs.
 func Models() []string { return slices.Sorted(maps.Keys(prices)) }
 
@@ -37,9 +41,11 @@ func (*Provider) Model(upstream string) (domain.Model, error) {
 		return domain.Model{}, domain.ErrModelNotFound
 	}
 	price.Version = priceVersion
+	caps := features
+	caps.ForcedTools = forcedTools[upstream]
 	return domain.Model{
 		ID: id + "/" + upstream, Provider: id, Upstream: upstream,
-		Capabilities: features.Only(implemented),
+		Capabilities: caps.Only(implemented),
 		Deployment:   domain.Remote,
 		DataPolicy:   domain.ThirdParty,
 		Prices:       []domain.Price{price},

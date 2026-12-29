@@ -3,6 +3,8 @@ package ollama
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"net"
 	"net/url"
 	"slices"
@@ -51,10 +53,15 @@ func (p *Provider) Model(name string) (domain.Model, error) {
 	}
 	m := domain.Model{
 		ID: id + "/" + name, Provider: id, Upstream: name,
-		Capabilities: domain.Capabilities{ContextWindow: p.context, MaxOutputTokens: p.context, Text: true, Temperature: true},
-		Deployment:   domain.Local,
-		DataPolicy:   domain.LocalOnly,
-		Prices:       domain.Free,
+		// Not every model can use tools. That is checked for each request,
+		// because only the server knows.
+		Capabilities: domain.Capabilities{
+			ContextWindow: p.context, MaxOutputTokens: p.context,
+			Text: true, Temperature: true, Streaming: true, Tools: true,
+		},
+		Deployment: domain.Local,
+		DataPolicy: domain.LocalOnly,
+		Prices:     domain.Free,
 	}
 	if !p.local {
 		m.Deployment, m.DataPolicy = domain.Remote, domain.OperatorHosted
@@ -62,18 +69,37 @@ func (p *Provider) Model(name string) (domain.Model, error) {
 	return m, nil
 }
 
-func (*Provider) Stream(context.Context, domain.Request) (providers.Stream, error) {
-	return nil, domain.ErrUnsupported
+type message struct {
+	Role       domain.Role `json:"role"`
+	Content    string      `json:"content"`
+	Thinking   string      `json:"thinking,omitempty"`
+	ToolCalls  []toolCall  `json:"tool_calls,omitempty"`
+	ToolName   string      `json:"tool_name,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
 }
 
-type message struct {
-	Role    domain.Role `json:"role"`
-	Content string      `json:"content"`
+type toolCall struct {
+	ID       string `json:"id,omitempty"`
+	Function struct {
+		Index     int             `json:"index"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+type tool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
 }
 
 type request struct {
 	Model    string    `json:"model"`
 	Messages []message `json:"messages"`
+	Tools    []tool    `json:"tools,omitempty"`
 	Stream   bool      `json:"stream"`
 	Options  options   `json:"options"`
 	// Both are always false. By default Ollama silently drops old messages
@@ -89,48 +115,125 @@ type options struct {
 }
 
 type response struct {
-	Message *struct {
-		Role      domain.Role `json:"role"`
-		Content   string      `json:"content"`
-		ToolCalls []any       `json:"tool_calls"`
-	} `json:"message"`
-	RemoteHost  string `json:"remote_host"`
-	Done        bool   `json:"done"`
-	DoneReason  string `json:"done_reason"`
-	PromptEval  *int   `json:"prompt_eval_count"`
-	CachedCount int    `json:"prompt_eval_cached_count"`
-	Eval        int    `json:"eval_count"`
+	Message     *message `json:"message"`
+	RemoteHost  string   `json:"remote_host"`
+	Done        bool     `json:"done"`
+	DoneReason  string   `json:"done_reason"`
+	PromptEval  *int     `json:"prompt_eval_count"`
+	CachedCount int      `json:"prompt_eval_cached_count"`
+	Eval        int      `json:"eval_count"`
+	Error       string   `json:"error"` // Only inside a stream.
 }
 
 func (p *Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
-	if _, err := providers.Check(ctx, p, r); err != nil {
+	body, err := p.prepare(ctx, r)
+	if err != nil {
 		return nil, err
-	}
-	if err := p.checkModel(ctx, r.Model.Upstream); err != nil {
-		return nil, err
-	}
-	body := request{
-		Model: r.Model.Upstream, Messages: []message{},
-		Options: options{NumCtx: p.context, NumPredict: r.MaxTokens, Temperature: r.Temperature},
-	}
-	for _, m := range r.Messages {
-		role := m.Role
-		if role == domain.Developer {
-			role = domain.System
-		}
-		body.Messages = append(body.Messages, message{role, strings.Join(upstream.Texts(m), "\n")})
 	}
 	var resp response
 	if _, err := p.client.Post(ctx, p.baseURL+"/api/chat", body, &resp); err != nil {
 		return nil, err
 	}
-	return decode(r, resp)
+	var a answer
+	if _, err := a.add(resp); err != nil {
+		return nil, err
+	}
+	if !resp.Done {
+		return nil, upstream.Malformed("")
+	}
+	return a.response(r)
+}
+
+func (p *Provider) Stream(ctx context.Context, r domain.Request) (domain.Stream, error) {
+	body, err := p.prepare(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	body.Stream = true
+	s, err := p.client.Open(ctx, p.baseURL+"/api/chat", body, upstream.Lines)
+	if err != nil {
+		return nil, err
+	}
+	var a answer
+	return s.Decode(func(data []byte) ([]domain.StreamEvent, error) {
+		var resp response
+		if a.held += len(data); a.held > upstream.MaxHeld || json.Unmarshal(data, &resp) != nil {
+			return nil, upstream.Malformed("")
+		}
+		if resp.Error != "" {
+			return nil, &domain.ProviderError{Kind: domain.Unavailable, Retryable: true}
+		}
+		events, err := a.add(resp)
+		if err != nil || !resp.Done {
+			return events, err
+		}
+		last, err := a.response(r)
+		if err != nil {
+			return nil, err
+		}
+		return append(events, upstream.Finished(last)...), nil
+	}, nil), nil
+}
+
+func (p *Provider) prepare(ctx context.Context, r domain.Request) (request, error) {
+	if _, err := providers.Check(ctx, p, r); err != nil {
+		return request{}, err
+	}
+	body := request{
+		Model: r.Model.Upstream, Messages: []message{},
+		Options: options{NumCtx: p.context, NumPredict: r.MaxTokens, Temperature: r.Temperature},
+	}
+	// The API has no tool choice, but leaving the tools out has that effect.
+	if r.ToolChoice.Mode != domain.ToolsNone {
+		for _, t := range r.Tools {
+			out := tool{Type: "function"}
+			out.Function.Name, out.Function.Description, out.Function.Parameters = t.Name, t.Description, t.Schema()
+			body.Tools = append(body.Tools, out)
+		}
+	}
+	names := map[string]string{} // Results repeat the name of their function.
+	needsTools := len(body.Tools) > 0
+	for _, m := range r.Messages {
+		out := message{Role: m.Role, Content: strings.Join(upstream.Texts(m), "\n")}
+		if m.Role == domain.Developer {
+			out.Role = domain.System
+		}
+		if m.Role == domain.Tool {
+			out.ToolCallID, out.ToolName = m.ToolCallID, names[m.ToolCallID]
+		}
+		for i, c := range m.ToolCalls {
+			args, err := upstream.Object(c.Arguments)
+			if err != nil {
+				return request{}, err
+			}
+			call := toolCall{ID: c.ID}
+			call.Function.Index, call.Function.Name, call.Function.Arguments = i, c.Name, args
+			out.ToolCalls = append(out.ToolCalls, call)
+			names[c.ID] = c.Name
+			needsTools = true
+		}
+		if m.ProviderData != nil {
+			var own state
+			if json.Unmarshal(m.ProviderData.Data, &own) != nil || own.Thinking == "" {
+				return request{}, domain.ErrMessages
+			}
+			out.Thinking = own.Thinking
+		}
+		body.Messages = append(body.Messages, out)
+	}
+	return body, p.checkModel(ctx, r.Model.Upstream, needsTools)
+}
+
+// state is what Ollama asks to have back between a tool call and its result.
+// The rest of the message has no signature or order to preserve.
+type state struct {
+	Thinking string `json:"thinking"`
 }
 
 // checkModel asks the server about the model before sending it any prompt. An
 // Ollama server also forwards some models to a hosted service, and only its own
 // metadata shows which. It also names what the model can do.
-func (p *Provider) checkModel(ctx context.Context, name string) error {
+func (p *Provider) checkModel(ctx context.Context, name string, tools bool) error {
 	var info struct {
 		RemoteHost   string   `json:"remote_host"`
 		RemoteModel  string   `json:"remote_model"`
@@ -142,34 +245,69 @@ func (p *Provider) checkModel(ctx context.Context, name string) error {
 	if info.RemoteHost != "" || info.RemoteModel != "" {
 		return domain.ErrModelNotFound
 	}
-	if !slices.Contains(info.Capabilities, "completion") {
+	if !slices.Contains(info.Capabilities, "completion") || tools && !slices.Contains(info.Capabilities, "tools") {
 		return domain.ErrUnsupported
 	}
 	return nil
 }
 
-func decode(r domain.Request, resp response) (*domain.Response, error) {
+// answer collects one or more partial responses.
+type answer struct {
+	text, thinking strings.Builder
+	calls          []domain.ToolCall
+	last           response
+	held           int
+}
+
+func (a *answer) add(resp response) ([]domain.StreamEvent, error) {
 	m := resp.Message
-	if m == nil || m.Role != domain.Assistant || len(m.ToolCalls) > 0 || !resp.Done || resp.RemoteHost != "" {
+	if m == nil || m.Role != domain.Assistant || resp.RemoteHost != "" {
 		return nil, upstream.Malformed("")
 	}
+	a.last = resp
+	a.text.WriteString(m.Content)
+	a.thinking.WriteString(m.Thinking)
+	events := upstream.TextEvent(m.Content)
+	for _, c := range m.ToolCalls {
+		args, err := upstream.Object(string(c.Function.Arguments))
+		if err != nil || c.Function.Name == "" {
+			return nil, upstream.Malformed("")
+		}
+		if c.ID == "" {
+			c.ID = "call_" + rand.Text()
+		}
+		events = append(events, upstream.CallEvent(domain.ToolCallDelta{Index: len(a.calls), ID: c.ID, Name: c.Function.Name, Arguments: string(args)})...)
+		a.calls = append(a.calls, domain.ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: string(args)})
+	}
+	return events, nil
+}
+
+func (a *answer) response(r domain.Request) (*domain.Response, error) {
 	finish := domain.Unknown
-	switch resp.DoneReason {
+	switch a.last.DoneReason {
 	case "stop":
 		finish = domain.Stop
 	case "length":
 		finish = domain.Length
 	}
 	var usage domain.Usage
-	if resp.PromptEval != nil {
+	if in := a.last.PromptEval; in != nil {
 		usage = domain.Usage{
-			Input: *resp.PromptEval, Output: resp.Eval, Total: *resp.PromptEval + resp.Eval,
-			CacheRead: resp.CachedCount, Source: domain.Reported,
+			Input: *in, Output: a.last.Eval, Total: *in + a.last.Eval,
+			CacheRead: a.last.CachedCount, Source: domain.Reported,
 		}
 	}
 	if usage.Validate() != nil {
 		return nil, upstream.Malformed("")
 	}
+	var data json.RawMessage
+	if len(a.calls) > 0 && a.thinking.Len() > 0 {
+		data, _ = json.Marshal(state{a.thinking.String()})
+	}
 	// A reasoning model that runs out of tokens while thinking has no content.
-	return upstream.Completion(r, []string{m.Content}, finish, usage, nil), nil
+	var texts []string
+	if a.text.Len() > 0 {
+		texts = []string{a.text.String()}
+	}
+	return upstream.Completion(r, texts, a.calls, finish, usage, data), nil
 }

@@ -3,7 +3,6 @@
 package upstream
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -60,39 +59,12 @@ func NewClient(header http.Header, requestIDHeader string, classify func(Failure
 // provider's request ID. Errors follow the provider contract and hold no
 // upstream text.
 func (c *Client) Post(ctx context.Context, url string, in, out any) (string, error) {
-	body, err := json.Marshal(in)
+	resp, id, err := c.send(ctx, url, in, "application/json")
 	if err != nil {
-		return "", &domain.ProviderError{Kind: domain.UpstreamFailure}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", &domain.ProviderError{Kind: domain.UpstreamFailure}
-	}
-	for name, values := range c.Header {
-		req.Header[name] = values
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", transportError(ctx, err, "")
+		return id, err
 	}
 	defer resp.Body.Close()
-	id := printable(resp.Header.Get(c.RequestIDHeader))
-
-	limit := int64(maxResponseBytes)
-	if resp.StatusCode != http.StatusOK {
-		limit = maxErrorBytes
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	if resp.StatusCode != http.StatusOK {
-		// The status already says what failed, even if its body is cut short.
-		if ctx.Err() != nil {
-			return id, ctx.Err()
-		}
-		return id, c.classify(resp, data, id)
-	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return id, transportError(ctx, err, id)
 	}
@@ -202,12 +174,16 @@ func Texts(m domain.Message) []string {
 	return texts
 }
 
-// Completion builds the canonical response for one assistant message.
-func Completion(r domain.Request, texts []string, finish domain.FinishReason, usage domain.Usage, state json.RawMessage) *domain.Response {
-	if len(texts) == 0 {
+// Completion builds the canonical response for one assistant message. A normal
+// stop with tool calls means that the model waits for their results.
+func Completion(r domain.Request, texts []string, calls []domain.ToolCall, finish domain.FinishReason, usage domain.Usage, state json.RawMessage) *domain.Response {
+	if len(texts) == 0 && len(calls) == 0 {
 		texts = []string{""}
 	}
-	message := domain.Message{Role: domain.Assistant}
+	if finish == domain.Stop && len(calls) > 0 {
+		finish = domain.ToolCalls
+	}
+	message := domain.Message{Role: domain.Assistant, ToolCalls: calls}
 	for _, text := range texts {
 		message.Content = append(message.Content, domain.ContentBlock{Type: "text", Text: text})
 	}

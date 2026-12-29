@@ -2,6 +2,7 @@ package providers_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -65,9 +66,14 @@ func live(t *testing.T, p providers.Provider, model string) {
 	}
 	first := complete(ctx, t, p, r)
 
-	// The second turn returns any provider data from the first.
+	// The second turn returns any provider data from the first. The third
+	// returns what was collected from a stream.
 	r.Messages = append(r.Messages, first, providertest.Message(domain.User, "Add 9 to that."))
+	second := stream(ctx, t, p, r, domain.Stop)
+	r.Messages = append(r.Messages, second, providertest.Message(domain.User, "Is that number prime?"))
 	complete(ctx, t, p, r)
+
+	liveTools(ctx, t, p, model)
 
 	// 20 is above every provider's minimum and too few for a list this long.
 	limit = 20
@@ -79,6 +85,82 @@ func live(t *testing.T, p providers.Provider, model string) {
 	if got := resp.Choices[0].FinishReason; got != domain.Length {
 		t.Errorf("truncated: finish reason %q", got)
 	}
+}
+
+// liveTools makes a streamed tool call and returns its result twice: as the
+// provider sent it, and as a client that dropped the provider data would.
+func liveTools(ctx context.Context, t *testing.T, p providers.Provider, model string) {
+	r := providertest.ToolRequest(t, p, model)
+	limit := 4000
+	r.MaxTokens = &limit
+	r.Messages = []domain.Message{providertest.Message(domain.User, "Use get_weather for Paris and for Rome. Then say which is warmer.")}
+	caps := r.Model.Capabilities
+	if caps.ForcedTools {
+		r.ToolChoice = domain.ToolChoice{Mode: domain.ToolNamed, Name: providertest.Tool}
+	}
+	calls := stream(ctx, t, p, r, domain.ToolCalls)
+	if t.Failed() {
+		return
+	}
+	r.ToolChoice = domain.ToolChoice{}
+	r.Messages = append(r.Messages, calls)
+	for i, c := range calls.ToolCalls {
+		result := providertest.Message(domain.Tool, []string{"12 degrees", "21 degrees"}[i%2])
+		result.ToolCallID = c.ID
+		r.Messages = append(r.Messages, result)
+	}
+	for _, data := range []*domain.ProviderData{calls.ProviderData, nil} {
+		r.Messages[1].ProviderData = data
+		resp, err := p.Complete(ctx, r)
+		if err != nil {
+			t.Errorf("results, provider data %t: %v", data != nil, err)
+			continue
+		}
+		// A model may ask for the other city before it answers.
+		if got := resp.Choices[0].FinishReason; got != domain.Stop && got != domain.ToolCalls {
+			t.Errorf("results: finish reason %q", got)
+		}
+		if calls.ProviderData == nil {
+			break
+		}
+	}
+
+	if caps.StrictTools && caps.SerialTools {
+		strict := providertest.ToolRequest(t, p, model)
+		strict.MaxTokens, strict.SerialTools = &limit, true
+		strict.Messages = r.Messages[:1]
+		strict.Tools = strict.Tools[:1]
+		strict.Tools[0].Strict = true
+		strict.Tools[0].Parameters = []byte(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}`)
+		if m := stream(ctx, t, p, strict, domain.ToolCalls); len(m.ToolCalls) != 1 {
+			t.Errorf("serial: %d calls", len(m.ToolCalls))
+		}
+	}
+}
+
+func stream(ctx context.Context, t *testing.T, p providers.Provider, r domain.Request, want domain.FinishReason) domain.Message {
+	t.Helper()
+	s, err := p.Stream(ctx, r)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	m, finish, err := providertest.Collect(t, s)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if finish.Reason != want || want == domain.Stop && len(m.Content) == 0 {
+		t.Errorf("stream: finish reason %q, %d content blocks", finish.Reason, len(m.Content))
+	}
+	for _, c := range m.ToolCalls {
+		if !json.Valid([]byte(c.Arguments)) {
+			t.Errorf("stream: invalid arguments for %s", c.Name)
+		}
+	}
+	if u := finish.Usage; u.Source != domain.Reported || u.Input < 1 || u.Output < 1 {
+		t.Errorf("stream: usage %+v", u)
+	}
+	t.Logf("streamed usage %+v, %d calls, provider data %t", finish.Usage, len(m.ToolCalls), m.ProviderData != nil)
+	return m
 }
 
 func complete(ctx context.Context, t *testing.T, p providers.Provider, r domain.Request) domain.Message {

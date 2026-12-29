@@ -1,11 +1,11 @@
 # Inference contracts
 
 These requirements cover the [current and planned request paths](README.md).
-The gateway implements one non-streaming text completion per request, with a
-configurable execution deadline that starts once the body is read. The registry resolves an exact ID or static
-alias once. No adapter supports tools or streaming yet. The types for those
-features describe the boundary for later phases. Retry, admission and
-settlement rules below apply once those capabilities are introduced.
+The gateway implements one text completion per request, streamed or not,
+with tool calls and a configurable execution deadline that starts once the
+body is read. The registry resolves an exact ID or static alias once. Retry,
+admission and settlement rules below apply once those capabilities are
+introduced.
 
 ## One request, multiple attempts
 
@@ -22,13 +22,14 @@ An upstream request ID, when supplied, is separate from both gateway IDs.
 | Request | Requested model, ordered messages, generation options, stream intent and tool definitions | Require a model and messages. Preserve the distinction between omitted options and explicit zero values. |
 | Message and content | Role, ordered typed content blocks, tool calls and tool result references | Reject malformed role/content combinations. Preserve block order and tool call IDs. Assistant and tool text may be empty. |
 | Provider data | Opaque provider state for one assistant message, with the provider that produced it | Return it only to that provider. Never log or interpret it outside the adapter. |
-| Tool definition and call | Name, argument schema, call ID and arguments | Assemble fragments by call identity. The gateway transports calls and results without executing tools. |
-| Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools, structured output, temperature, deployment and data policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. A feature stays off until the adapter implements it, even if the model has it. |
+| Tool definition and choice | Name, description, argument schema as written, strictness, and whether a call is optional, required, named or limited to one | Require unique names that every provider accepts. Reject a choice or strictness that the model cannot honor. |
+| Tool call and result | Call ID, name and the model's own argument text | Every call needs exactly one result directly after it. Transport both without executing tools or checking arguments against the schema. |
+| Model and capabilities | Logical ID, provider, upstream ID, context and output limits, modalities, streaming, tools with their choices, structured output, temperature, deployment and data policy | Check requested features and limits before dispatch. Unknown support cannot satisfy a required feature. A feature stays off until the adapter implements it, even if the model has it. |
 | Price | Version, effective date and integer rates for input, cache reads, cache writes and output, with an optional tier for long input | Validate at startup. A hosted model without a price cannot be registered. |
 | Response | Actual model, ordered choices, assistant content, tool calls, finish reasons and usage | Preserve the selected model even when the request used an alias. |
 | Finish reason | Normal stop, length limit, tool calls, filtering or unknown outcome | An unknown upstream reason must never become a normal stop by default. |
 | Usage | Input, output and total tokens when available, cached input portions, plus whether counts are reported, estimated or unknown | Reject negative counts. Input includes cached tokens. Missing usage cannot establish zero cost. |
-| Stream event | Ordered content or tool deltas, choice and call identifiers, usage, completion or error | Preserve order within each choice. Emit one terminal outcome and no further events. |
+| Stream event | A text fragment, a tool call fragment with its index, or the outcome with finish reason, usage and provider data | Calls start in index order with an ID and name. Emit one outcome and no further events. A stream that ends without one has failed. |
 | Provider error | Stable category, safe description, retry information and optional upstream correlation ID | Keep credentials, raw responses and provider-specific error types out of public errors. |
 
 Representing a feature in the domain does not enable it at the HTTP boundary.
@@ -62,12 +63,15 @@ server's own metadata before each prompt, because Ollama can also forward a
 model to its hosted service.
 
 Clients can alter the provider data they return. Before replaying it, an
-adapter checks that it holds only assistant text and reasoning. Other content
+adapter checks that it holds only assistant text, reasoning and tool calls. Other content
 could refer to files or stored responses in the operator's account.
 
-Execution owns cancellation and closes an opened stream on every exit path.
-Adapters must stop upstream work on cancellation, bound buffering and surface
-malformed or prematurely terminated streams as failures. The HTTP layer
+The context given to a stream governs its whole life. The HTTP layer closes an
+opened stream on every exit path, and execution records an abandoned one.
+Adapters must stop upstream work on cancellation or closing, bound buffering,
+read only on request and surface malformed or prematurely terminated streams
+as failures. A failure after the first event reaches the client as an `error`
+event without the closing `[DONE]`. The HTTP layer
 owns OpenAI-compatible JSON, server-sent events and public error mapping.
 Adapters must never write to an HTTP response writer.
 

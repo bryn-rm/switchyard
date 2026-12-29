@@ -21,7 +21,9 @@ const (
 )
 
 // implemented lists what this adapter can translate so far.
-var implemented = domain.Capabilities{Text: true}
+var implemented = domain.Capabilities{
+	Text: true, Streaming: true, Tools: true, ForcedTools: true, StrictTools: true, SerialTools: true,
+}
 
 type Provider struct {
 	url    string
@@ -35,16 +37,37 @@ func New(baseURL, apiKey string) *Provider {
 
 func (*Provider) ID() string { return id }
 
-func (*Provider) Stream(context.Context, domain.Request) (providers.Stream, error) {
-	return nil, domain.ErrUnsupported
-}
-
 type request struct {
 	Model           string   `json:"model"`
 	Input           []any    `json:"input"`
 	MaxOutputTokens *int     `json:"max_output_tokens,omitempty"`
 	Store           bool     `json:"store"` // Always false, so OpenAI keeps no conversation state.
 	Include         []string `json:"include"`
+	Stream          bool     `json:"stream,omitempty"`
+	Tools           []tool   `json:"tools,omitempty"`
+	ToolChoice      any      `json:"tool_choice,omitempty"`
+	ParallelCalls   *bool    `json:"parallel_tool_calls,omitempty"`
+}
+
+type tool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Strict      bool            `json:"strict"` // This API assumes true when it is missing.
+}
+
+type functionCall struct {
+	Type      string `json:"type"`
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type functionOutput struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+	Output string `json:"output"`
 }
 
 type inputMessage struct {
@@ -58,8 +81,14 @@ type inputText struct {
 }
 
 type item struct {
-	Type    string      `json:"type"`
-	Role    domain.Role `json:"role"`
+	Type  string      `json:"type"`
+	Role  domain.Role `json:"role"`
+	Phase string      `json:"phase"`
+
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+
 	Content []struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
@@ -88,25 +117,63 @@ type response struct {
 }
 
 func (p *Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
-	if _, err := providers.Check(ctx, p, r); err != nil {
-		return nil, err
-	}
-	input, err := encode(r.Messages)
+	body, err := p.encode(ctx, r)
 	if err != nil {
 		return nil, err
 	}
 	var resp response
-	upstreamID, err := p.client.Post(ctx, p.url, request{
-		Model: r.Model.Upstream, Input: input, MaxOutputTokens: r.MaxTokens,
-		Include: []string{"reasoning.encrypted_content"},
-	}, &resp)
+	upstreamID, err := p.client.Post(ctx, p.url, body, &resp)
 	if err != nil {
 		return nil, err
 	}
 	return decode(r, resp, upstreamID)
 }
 
-func encode(messages []domain.Message) ([]any, error) {
+func (p *Provider) Stream(ctx context.Context, r domain.Request) (domain.Stream, error) {
+	body, err := p.encode(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	body.Stream = true
+	s, err := p.client.Open(ctx, p.url, body, upstream.SSE)
+	if err != nil {
+		return nil, err
+	}
+	d := &streamDecoder{request: r, upstreamID: s.RequestID, calls: map[int]int{}}
+	return s.Decode(d.next, nil), nil
+}
+
+func (p *Provider) encode(ctx context.Context, r domain.Request) (request, error) {
+	if _, err := providers.Check(ctx, p, r); err != nil {
+		return request{}, err
+	}
+	input, err := encodeInput(r.Messages)
+	if err != nil {
+		return request{}, err
+	}
+	body := request{
+		Model: r.Model.Upstream, Input: input, MaxOutputTokens: r.MaxTokens,
+		Include: []string{"reasoning.encrypted_content"},
+	}
+	for _, t := range r.Tools {
+		body.Tools = append(body.Tools, tool{"function", t.Name, t.Description, t.Schema(), t.Strict})
+	}
+	if len(r.Tools) == 0 {
+		return body, nil
+	}
+	switch c := r.ToolChoice; c.Mode {
+	case domain.ToolNamed:
+		body.ToolChoice = map[string]string{"type": "function", "name": c.Name}
+	case domain.ToolsNone, domain.ToolsRequired:
+		body.ToolChoice = string(c.Mode)
+	}
+	if r.SerialTools {
+		body.ParallelCalls = new(bool)
+	}
+	return body, nil
+}
+
+func encodeInput(messages []domain.Message) ([]any, error) {
 	input := []any{}
 	for _, m := range messages {
 		if m.ProviderData != nil {
@@ -122,6 +189,13 @@ func encode(messages []domain.Message) ([]any, error) {
 			if texts := upstream.Texts(m); len(texts) > 0 {
 				input = append(input, inputMessage{m.Role, strings.Join(texts, "\n")})
 			}
+			for _, c := range m.ToolCalls {
+				input = append(input, functionCall{"function_call", c.ID, c.Name, c.Arguments})
+			}
+			continue
+		}
+		if m.Role == domain.Tool {
+			input = append(input, functionOutput{"function_call_output", m.ToolCallID, strings.Join(upstream.Texts(m), "\n")})
 			continue
 		}
 		parts := []inputText{}
@@ -143,7 +217,7 @@ func ownItems(data json.RawMessage) ([]any, error) {
 	items := make([]any, len(raw))
 	for i, r := range raw {
 		var it item
-		if json.Unmarshal(r, &it) != nil || !(it.Type == "reasoning" || it.Type == "message" && it.Role == domain.Assistant) {
+		if json.Unmarshal(r, &it) != nil || !(it.Type == "reasoning" || it.Type == "function_call" || it.Type == "message" && it.Role == domain.Assistant) {
 			return nil, domain.ErrMessages
 		}
 		for _, c := range it.Content {
@@ -169,22 +243,20 @@ func decode(r domain.Request, resp response, upstreamID string) (*domain.Respons
 			finish = domain.Filtered
 		}
 	case "failed":
-		pe := &domain.ProviderError{Kind: domain.UpstreamFailure, UpstreamID: upstreamID}
+		code := ""
 		if resp.Error != nil {
-			switch resp.Error.Code {
-			case "server_error":
-				pe.Kind, pe.Retryable = domain.Unavailable, true
-			case "rate_limit_exceeded":
-				pe.Kind, pe.Retryable = domain.RateLimited, true
-			}
+			code = resp.Error.Code
 		}
-		return nil, pe
+		return nil, failure(code, upstreamID)
 	default:
 		return nil, upstream.Malformed(upstreamID)
 	}
 
 	var texts []string
-	reasoning := false
+	var calls []domain.ToolCall
+	// Reasoning must come back for later turns, and so must the label that
+	// separates commentary before a tool call from the final answer.
+	stateful := false
 	for _, raw := range resp.Output {
 		var it item
 		if json.Unmarshal(raw, &it) != nil {
@@ -192,8 +264,14 @@ func decode(r domain.Request, resp response, upstreamID string) (*domain.Respons
 		}
 		switch it.Type {
 		case "reasoning":
-			reasoning = true
+			stateful = true
+		case "function_call":
+			if it.CallID == "" || it.Name == "" {
+				return nil, upstream.Malformed(upstreamID)
+			}
+			calls = append(calls, domain.ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments})
 		case "message":
+			stateful = stateful || it.Phase == "commentary"
 			for _, c := range it.Content {
 				switch c.Type {
 				case "output_text":
@@ -210,11 +288,11 @@ func decode(r domain.Request, resp response, upstreamID string) (*domain.Respons
 			return nil, upstream.Malformed(upstreamID)
 		}
 	}
-	if len(texts) == 0 && finish == domain.Stop {
+	if len(texts) == 0 && len(calls) == 0 && finish == domain.Stop {
 		return nil, upstream.Malformed(upstreamID)
 	}
 	var state json.RawMessage
-	if reasoning {
+	if stateful {
 		data, err := json.Marshal(resp.Output)
 		if err != nil {
 			return nil, upstream.Malformed(upstreamID)
@@ -232,7 +310,86 @@ func decode(r domain.Request, resp response, upstreamID string) (*domain.Respons
 	if usage.Validate() != nil {
 		return nil, upstream.Malformed(upstreamID)
 	}
-	return upstream.Completion(r, texts, finish, usage, state), nil
+	return upstream.Completion(r, texts, calls, finish, usage, state), nil
+}
+
+// failure classifies an error reported after a successful HTTP status.
+func failure(code, upstreamID string) error {
+	pe := &domain.ProviderError{Kind: domain.UpstreamFailure, UpstreamID: upstreamID}
+	switch code {
+	case "server_error", "server_is_overloaded":
+		pe.Kind, pe.Retryable = domain.Unavailable, true
+	case "rate_limit_exceeded", "slow_down":
+		pe.Kind, pe.Retryable = domain.RateLimited, true
+	case "context_length_exceeded":
+		return domain.ErrContextLength
+	}
+	if accountLimit(code) {
+		pe.Kind = domain.QuotaExhausted
+	}
+	return pe
+}
+
+func accountLimit(code string) bool {
+	switch code {
+	case "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+		"api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "insufficient_quota":
+		return true
+	}
+	return false
+}
+
+// streamDecoder translates typed events. The closing event repeats the whole
+// response, so it alone decides the outcome, usage and provider data.
+type streamDecoder struct {
+	request    domain.Request
+	upstreamID string
+	calls      map[int]int // Output index to tool call index.
+}
+
+func (d *streamDecoder) next(data []byte) ([]domain.StreamEvent, error) {
+	var e struct {
+		Type        string   `json:"type"`
+		Delta       string   `json:"delta"`
+		OutputIndex int      `json:"output_index"`
+		Item        item     `json:"item"`
+		Response    response `json:"response"`
+		Code        string   `json:"code"`
+	}
+	if json.Unmarshal(data, &e) != nil {
+		return nil, upstream.Malformed(d.upstreamID)
+	}
+	switch e.Type {
+	case "":
+		return nil, upstream.Malformed(d.upstreamID)
+	case "response.output_text.delta", "response.refusal.delta":
+		return upstream.TextEvent(e.Delta), nil
+	case "response.output_item.added":
+		if e.Item.Type != "function_call" {
+			return nil, nil
+		}
+		index := len(d.calls)
+		d.calls[e.OutputIndex] = index
+		return upstream.CallEvent(domain.ToolCallDelta{Index: index, ID: e.Item.CallID, Name: e.Item.Name, Arguments: e.Item.Arguments}), nil
+	case "response.function_call_arguments.delta":
+		index, ok := d.calls[e.OutputIndex]
+		if !ok {
+			return nil, upstream.Malformed(d.upstreamID)
+		}
+		if e.Delta == "" {
+			return nil, nil
+		}
+		return upstream.CallEvent(domain.ToolCallDelta{Index: index, Arguments: e.Delta}), nil
+	case "response.completed", "response.incomplete", "response.failed":
+		resp, err := decode(d.request, e.Response, d.upstreamID)
+		if err != nil {
+			return nil, err
+		}
+		return upstream.Finished(resp), nil
+	case "error":
+		return nil, failure(e.Code, d.upstreamID)
+	}
+	return nil, nil // Progress and repeated content.
 }
 
 func classify(f upstream.Failure, pe *domain.ProviderError) error {
@@ -244,14 +401,10 @@ func classify(f upstream.Failure, pe *domain.ProviderError) error {
 	}
 	// The status alone decides when the body is not in the documented form.
 	_ = json.Unmarshal(f.Body, &body)
-	switch body.Error.Code {
-	case "context_length_exceeded":
+	if body.Error.Code == "context_length_exceeded" {
 		return domain.ErrContextLength
-	case "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
-		"api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "insufficient_quota":
-		pe.Kind, pe.Retryable = domain.QuotaExhausted, false
 	}
-	if body.Error.Type == "insufficient_quota" {
+	if accountLimit(body.Error.Code) || body.Error.Type == "insufficient_quota" {
 		pe.Kind, pe.Retryable = domain.QuotaExhausted, false
 	}
 	return nil

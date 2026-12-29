@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -19,6 +20,16 @@ type stubProvider struct {
 	mock.Provider
 	calls  []domain.Request
 	result func() (*domain.Response, error)
+	stream domain.Stream
+}
+
+func (p *stubProvider) Stream(ctx context.Context, r domain.Request) (domain.Stream, error) {
+	p.calls = append(p.calls, r)
+	if p.result != nil {
+		_, err := p.result()
+		return p.stream, err
+	}
+	return p.Provider.Stream(ctx, r)
 }
 
 func (p *stubProvider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
@@ -73,7 +84,7 @@ func TestRejectedBeforeDispatch(t *testing.T) {
 		change func(*domain.Request)
 		want   error
 	}{
-		{"tools", t.Context(), func(r *domain.Request) { r.Tools = []domain.ToolDefinition{{Name: "x"}} }, domain.ErrUnsupported},
+		{"strict tools", t.Context(), func(r *domain.Request) { r.Tools = []domain.ToolDefinition{{Name: "x", Strict: true}} }, domain.ErrUnsupported},
 		{"stream", t.Context(), func(r *domain.Request) { r.Stream = true }, domain.ErrUnsupported},
 		{"model", t.Context(), func(r *domain.Request) { r.RequestedModel = "missing" }, domain.ErrModelNotFound},
 		{"invalid", t.Context(), func(r *domain.Request) { r.Messages = nil }, domain.ErrMessages},
@@ -83,6 +94,12 @@ func TestRejectedBeforeDispatch(t *testing.T) {
 		tc.change(&r)
 		if _, err := e.Complete(tc.ctx, r); err != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if tc.name == "stream" {
+			continue // Refused only by Complete.
+		}
+		if _, _, err := e.Stream(tc.ctx, r); err != tc.want {
+			t.Errorf("%s: stream got %v, want %v", tc.name, err, tc.want)
 		}
 	}
 	if len(p.calls) != 0 {
@@ -140,6 +157,88 @@ func TestFailureClassification(t *testing.T) {
 		}
 		if !strings.Contains(logs.String(), tc.log) || strings.Contains(logs.String(), "secret") {
 			t.Errorf("%s: logs %s", tc.name, logs)
+		}
+	}
+}
+
+// events is a stream with a fixed course. It ends with err or io.EOF.
+type events struct {
+	list   []domain.StreamEvent
+	err    error
+	closed int
+}
+
+func (s *events) Next() (domain.StreamEvent, error) {
+	if len(s.list) > 0 {
+		e := s.list[0]
+		s.list = s.list[1:]
+		return e, nil
+	}
+	if s.err != nil {
+		return domain.StreamEvent{}, s.err
+	}
+	return domain.StreamEvent{}, io.EOF
+}
+
+func (s *events) Close() error { s.closed++; return nil }
+
+func TestStream(t *testing.T) {
+	text := domain.StreamEvent{Text: "secret answer"}
+	finish := domain.StreamEvent{Finish: &domain.Finish{Reason: domain.Stop, Usage: domain.Usage{Input: 3, Output: 2, Total: 5, Source: domain.Reported}}}
+	limited := &domain.ProviderError{Kind: domain.RateLimited}
+	for name, tc := range map[string]struct {
+		stream *events
+		read   int // Events to read before closing. Negative reads to the end.
+		kind   domain.ErrorKind
+		err    error
+		log    string
+	}{
+		"complete":        {&events{list: []domain.StreamEvent{text, finish}}, -1, "", io.EOF, `"msg":"attempt completed"`},
+		"not read to end": {&events{list: []domain.StreamEvent{text, finish}}, 2, "", nil, `"output_tokens":2`},
+		"failure":         {&events{list: []domain.StreamEvent{text}, err: limited}, -1, domain.RateLimited, nil, `"error_kind":"rate_limit"`},
+		"cancelled":       {&events{list: []domain.StreamEvent{text}, err: context.Canceled}, -1, "", context.Canceled, `"error_kind":"cancelled"`},
+		"unclassified":    {&events{err: errors.New("sk-secret")}, -1, domain.UpstreamFailure, nil, `"error_type":"*errors.errorString"`},
+		"no outcome":      {&events{list: []domain.StreamEvent{text}}, -1, domain.UpstreamFailure, nil, `"msg":"attempt failed"`},
+		"out of order":    {&events{list: []domain.StreamEvent{{ToolCall: &domain.ToolCallDelta{Index: 3}}}}, -1, domain.UpstreamFailure, nil, `"msg":"attempt failed"`},
+		"after the end":   {&events{list: []domain.StreamEvent{text, finish, text}}, -1, domain.UpstreamFailure, nil, `"msg":"attempt completed"`},
+		"abandoned":       {&events{list: []domain.StreamEvent{text, finish}}, 1, "", nil, `"error_kind":"cancelled"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, p, logs := setup(t)
+			p.stream, p.result = tc.stream, func() (*domain.Response, error) { return nil, nil }
+			model, s, err := e.Stream(t.Context(), request())
+			if err != nil || model != "mock/chat" || !p.calls[0].Stream || p.calls[0].AttemptID == "" {
+				t.Fatalf("got %q, %v", model, err)
+			}
+			for n := 0; err == nil && n != tc.read; n++ {
+				_, err = s.Next()
+			}
+			var pe *domain.ProviderError
+			if tc.kind == "" && err != tc.err || tc.kind != "" && (!errors.As(err, &pe) || pe.Kind != tc.kind) {
+				t.Errorf("got %v", err)
+			}
+			if err != nil {
+				if _, again := s.Next(); again != err {
+					t.Errorf("then %v", again)
+				}
+			}
+			s.Close()
+			got := logs.String()
+			if !strings.Contains(got, tc.log) || strings.Count(got, "\n") != 1 || !strings.Contains(got, `"stream":true`) || strings.Contains(got, "secret") {
+				t.Errorf("logs %s", got)
+			}
+			if tc.stream.closed != 1 {
+				t.Errorf("closed %d times", tc.stream.closed)
+			}
+		})
+	}
+
+	e, p, logs := setup(t)
+	for _, want := range []error{limited, nil} { // Nil stands for no stream and no error.
+		logs.Reset()
+		p.result = func() (*domain.Response, error) { return nil, want }
+		if _, s, err := e.Stream(t.Context(), request()); err == nil || s != nil || want != nil && err != want || strings.Count(logs.String(), "attempt failed") != 1 {
+			t.Errorf("refused: %v, %v, logs %s", s, err, logs)
 		}
 	}
 }

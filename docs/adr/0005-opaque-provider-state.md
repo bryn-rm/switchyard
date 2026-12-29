@@ -29,4 +29,5 @@ domain and still lose the order of text, reasoning and tool calls.
 Clients that rebuild messages by hand lose this state and continue without
 earlier reasoning. The field repeats visible content, which increases request
 size. Its contents come from the client, so adapters must treat them as
-untrusted input. Streaming delivery is a Phase 3 decision.
+untrusted input. [ADR 0007](0007-streaming-and-tools.md) covers
+delivery in streams.

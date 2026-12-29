@@ -23,6 +23,9 @@ type Capabilities struct {
 	Text, ImageInput               bool
 	Streaming, Tools               bool
 	StructuredOutput, Temperature  bool
+	// ForcedTools can require a tool call, StrictTools holds arguments to the
+	// schema and SerialTools limits an answer to one call.
+	ForcedTools, StrictTools, SerialTools bool
 }
 
 // Only keeps the limits and drops features that allowed lacks.
@@ -33,6 +36,9 @@ func (c Capabilities) Only(allowed Capabilities) Capabilities {
 	c.Tools = c.Tools && allowed.Tools
 	c.StructuredOutput = c.StructuredOutput && allowed.StructuredOutput
 	c.Temperature = c.Temperature && allowed.Temperature
+	c.ForcedTools = c.ForcedTools && allowed.ForcedTools
+	c.StrictTools = c.StrictTools && allowed.StrictTools
+	c.SerialTools = c.SerialTools && allowed.SerialTools
 	return c
 }
 

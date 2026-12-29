@@ -13,7 +13,7 @@ import (
 // the one for a single synchronous request.
 var features = domain.Capabilities{
 	ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
-	Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true,
+	Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true, ForcedTools: true,
 }
 
 var rates = map[string]domain.Rates{

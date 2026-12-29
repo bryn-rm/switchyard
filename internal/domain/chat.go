@@ -17,6 +17,9 @@ type Request struct {
 	MaxTokens            *int
 	Stream               bool
 	Tools                []ToolDefinition
+	ToolChoice           ToolChoice
+	// SerialTools limits the answer to one tool call at a time.
+	SerialTools bool
 }
 
 type Role string
@@ -50,15 +53,6 @@ type ProviderData struct {
 type ContentBlock struct {
 	Type string
 	Text string
-}
-
-type ToolDefinition struct {
-	Name, Description string
-	Parameters        map[string]any
-}
-
-type ToolCall struct {
-	ID, Name, Arguments string
 }
 
 func (r Request) Validate() error {
@@ -97,16 +91,9 @@ func (r Request) Validate() error {
 		if blank {
 			return ErrMessages
 		}
-		for _, call := range m.ToolCalls {
-			if call.ID == "" || strings.TrimSpace(call.Name) == "" {
-				return ErrMessages
-			}
-		}
 	}
-	for _, tool := range r.Tools {
-		if strings.TrimSpace(tool.Name) == "" {
-			return ErrTools
-		}
+	if err := validateTools(r); err != nil {
+		return err
 	}
 	if t := r.Temperature; t != nil && (*t < 0 || *t > 2 || math.IsNaN(*t)) {
 		return ErrTemperature
@@ -121,6 +108,14 @@ func (r Request) Validate() error {
 func (c Capabilities) Check(r Request) error {
 	if !c.Text || (r.Stream && !c.Streaming) || (len(r.Tools) > 0 && !c.Tools) {
 		return ErrUnsupported
+	}
+	if r.ToolChoice.forced() && !c.ForcedTools || r.SerialTools && !c.SerialTools {
+		return ErrUnsupported
+	}
+	for _, tool := range r.Tools {
+		if tool.Strict && !c.StrictTools {
+			return ErrUnsupported
+		}
 	}
 	if r.Temperature != nil && !c.Temperature {
 		return ErrNoTemperature
@@ -181,13 +176,4 @@ func (u Usage) Validate() error {
 		return errors.New("cached tokens exceed input tokens")
 	}
 	return nil
-}
-
-type StreamEvent struct {
-	ChoiceIndex  int
-	Delta        string
-	ToolDelta    *ToolCall
-	Usage        *Usage
-	FinishReason FinishReason
-	Err          error
 }

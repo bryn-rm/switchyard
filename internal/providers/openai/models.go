@@ -15,6 +15,7 @@ const priceVersion = "openai-2026-12-23"
 var features = domain.Capabilities{
 	ContextWindow: 1_050_000, MaxOutputTokens: 128_000,
 	Text: true, ImageInput: true, Streaming: true, Tools: true, StructuredOutput: true,
+	ForcedTools: true, StrictTools: true, SerialTools: true,
 }
 
 // Above 272K input tokens the long rates apply to the whole request.

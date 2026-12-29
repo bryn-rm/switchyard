@@ -28,14 +28,17 @@ type chatRequest struct {
 	MaxTokens           *int            `json:"max_tokens"`
 	MaxCompletionTokens *int            `json:"max_completion_tokens"`
 	Stream              bool            `json:"stream"`
-	Tools               json.RawMessage `json:"tools"`
+	StreamOptions       *streamOptions  `json:"stream_options"`
+	Tools               []chatTool      `json:"tools"`
+	ToolChoice          json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls"`
 	N                   *int            `json:"n"`
 }
 
 type chatMessage struct {
 	Role         domain.Role     `json:"role"`
 	Content      json.RawMessage `json:"content"`
-	ToolCalls    json.RawMessage `json:"tool_calls"`
+	ToolCalls    []chatToolCall  `json:"tool_calls"`
 	ToolCallID   *string         `json:"tool_call_id"`
 	ProviderData *providerData   `json:"provider_data"`
 
@@ -44,6 +47,11 @@ type chatMessage struct {
 	Annotations  json.RawMessage `json:"annotations"`
 	Audio        json.RawMessage `json:"audio"`
 	FunctionCall json.RawMessage `json:"function_call"`
+	Parsed       json.RawMessage `json:"parsed"`
+
+	// Name repeats the function's name on tool messages. The call ID already
+	// identifies it.
+	Name *string `json:"name"`
 }
 
 // providerData is a Switchyard extension to the assistant message. Clients
@@ -57,6 +65,7 @@ const (
 	errBadJSON           domain.RequestError = "invalid JSON or unsupported request field"
 	errConflictingLimits domain.RequestError = "specify only one of max_tokens and max_completion_tokens"
 	errBody              domain.RequestError = "could not read the request body"
+	errStreamOptions     domain.RequestError = "stream_options requires stream"
 )
 
 // present treats an explicit null as an omitted field.
@@ -71,47 +80,63 @@ func decode(data []byte, target any) error {
 	return nil
 }
 
-func parseRequest(data []byte) (domain.Request, error) {
+// parseRequest also reports whether a stream should end with its usage.
+func parseRequest(data []byte) (req domain.Request, usage bool, err error) {
 	var wire chatRequest
-	var req domain.Request
 	if err := decode(data, &wire); err != nil {
-		return req, err
+		return req, false, err
 	}
 	req.RequestedModel = wire.Model
 	if wire.MaxTokens != nil && wire.MaxCompletionTokens != nil {
-		return req, errConflictingLimits
+		return req, false, errConflictingLimits
 	}
 	if wire.MaxCompletionTokens != nil {
 		wire.MaxTokens = wire.MaxCompletionTokens
 	}
-	if wire.Stream || present(wire.Tools) || (wire.N != nil && *wire.N != 1) {
-		return req, domain.ErrUnsupported
+	if wire.N != nil && *wire.N != 1 {
+		return req, false, domain.ErrUnsupported
 	}
-	req.Temperature, req.MaxTokens = wire.Temperature, wire.MaxTokens
+	if wire.StreamOptions != nil && !wire.Stream {
+		return req, false, errStreamOptions
+	}
+	req.Temperature, req.MaxTokens, req.Stream = wire.Temperature, wire.MaxTokens, wire.Stream
+	if err := parseTools(wire, &req); err != nil {
+		return req, false, err
+	}
 	for _, m := range wire.Messages {
 		// Other providers' replies can include an empty annotations list.
 		annotated := present(m.Annotations) && string(m.Annotations) != "[]"
-		if m.Role == domain.Tool || m.ToolCallID != nil || annotated ||
-			present(m.ToolCalls) || present(m.Refusal) || present(m.Audio) || present(m.FunctionCall) {
-			return req, domain.ErrUnsupported
+		if annotated || present(m.Refusal) || present(m.Audio) || present(m.FunctionCall) || present(m.Parsed) ||
+			m.Name != nil && m.Role != domain.Tool {
+			return req, false, domain.ErrUnsupported
 		}
 		content, err := parseContent(m.Content)
 		if err != nil {
-			return req, err
+			return req, false, err
 		}
 		msg := domain.Message{Role: m.Role, Content: content}
+		if msg.ToolCalls, err = parseToolCalls(m.ToolCalls); err != nil {
+			return req, false, err
+		}
+		if m.ToolCallID != nil {
+			msg.ToolCallID = *m.ToolCallID
+		}
 		if d := m.ProviderData; d != nil {
 			msg.ProviderData = &domain.ProviderData{Provider: d.Provider, Data: d.Data}
 		}
 		req.Messages = append(req.Messages, msg)
 	}
-	return req, nil
+	return req, wire.StreamOptions != nil && wire.StreamOptions.IncludeUsage, nil
 }
 
-// parseContent accepts a string or an array of text blocks. Null and an empty
-// array produce no blocks, which the domain rejects.
+// parseContent accepts a string or an array of text blocks. A missing or null
+// content and an empty array produce no blocks, which the domain accepts only
+// beside tool calls.
 func parseContent(raw json.RawMessage) ([]domain.ContentBlock, error) {
-	if len(raw) == 0 || raw[0] != '[' {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[0] != '[' {
 		var text *string
 		if json.Unmarshal(raw, &text) != nil {
 			return nil, domain.ErrMessages
@@ -168,7 +193,7 @@ func (s server) chat(x *exchange, r *http.Request) {
 	// Errors mean the writer has no deadlines, as in handler tests.
 	conn := http.NewResponseController(x)
 	conn.SetReadDeadline(time.Now().Add(s.uploadTimeout))
-	conn.SetWriteDeadline(time.Now().Add(s.uploadTimeout + writeTimeout))
+	conn.SetWriteDeadline(time.Now().Add(s.uploadTimeout + s.writeTimeout))
 	data, err := io.ReadAll(http.MaxBytesReader(x, r.Body, maxBodyBytes))
 	if err != nil {
 		var large *http.MaxBytesError
@@ -182,9 +207,9 @@ func (s server) chat(x *exchange, r *http.Request) {
 		}
 		return
 	}
-	conn.SetWriteDeadline(time.Now().Add(s.RequestTimeout + writeTimeout))
+	conn.SetWriteDeadline(time.Now().Add(s.RequestTimeout + s.writeTimeout))
 
-	req, err := parseRequest(data)
+	req, usage, err := parseRequest(data)
 	x.requestedModel = req.RequestedModel
 	if err != nil {
 		x.fail(err)
@@ -193,6 +218,10 @@ func (s server) chat(x *exchange, r *http.Request) {
 	req.RequestID = x.id
 	ctx, cancel := context.WithTimeout(r.Context(), s.RequestTimeout)
 	defer cancel()
+	if req.Stream {
+		s.stream(ctx, x, req, usage)
+		return
+	}
 	resp, err := s.Completer.Complete(ctx, req)
 	if err != nil {
 		x.fail(err)
@@ -209,13 +238,8 @@ func writeCompletion(x *exchange, resp *domain.Response) {
 		return
 	}
 	choice := resp.Choices[0]
-	if choice.Message.Role != domain.Assistant || len(choice.Message.ToolCalls) != 0 {
-		x.fail(invalid)
-		return
-	}
-	switch choice.FinishReason {
-	case domain.Stop, domain.Length, domain.Filtered:
-	default:
+	calls := choice.Message.ToolCalls
+	if choice.Message.Role != domain.Assistant || !deliverable(choice.FinishReason) || choice.FinishReason == domain.ToolCalls && len(calls) == 0 {
 		x.fail(invalid)
 		return
 	}
@@ -228,15 +252,25 @@ func writeCompletion(x *exchange, resp *domain.Response) {
 		content.WriteString(b.Text)
 	}
 	message := map[string]any{"role": choice.Message.Role, "content": content.String()}
+	if len(calls) > 0 {
+		if content.Len() == 0 {
+			message["content"] = nil
+		}
+		wire := make([]chatToolCall, len(calls))
+		for i, c := range calls {
+			wire[i] = chatToolCall{ID: c.ID, Type: "function", Function: chatFunctionCall{Name: c.Name, Arguments: c.Arguments}}
+		}
+		message["tool_calls"] = wire
+	}
 	if d := choice.Message.ProviderData; d != nil {
-		if d.Provider == "" || !json.Valid(d.Data) {
+		if !validData(d) {
 			x.fail(invalid)
 			return
 		}
 		message["provider_data"] = providerData{Provider: d.Provider, Data: d.Data}
 	}
 	result := map[string]any{
-		"id":      "chatcmpl-" + x.id,
+		"id":      x.completionID(),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
 		"model":   resp.Model,
@@ -247,13 +281,30 @@ func writeCompletion(x *exchange, resp *domain.Response) {
 		}},
 	}
 	if u := resp.Usage; u.Source != domain.UsageUnknown {
-		usage := map[string]any{"prompt_tokens": u.Input, "completion_tokens": u.Output, "total_tokens": u.Total}
-		if u.CacheRead > 0 {
-			usage["prompt_tokens_details"] = map[string]int{"cached_tokens": u.CacheRead}
-		}
-		result["usage"] = usage
+		result["usage"] = wireUsage(u)
 	}
 	writeJSON(x, http.StatusOK, result)
+}
+
+func (x *exchange) completionID() string { return "chatcmpl-" + x.id }
+
+// deliverable reports whether the public format can express the outcome.
+func deliverable(r domain.FinishReason) bool {
+	switch r {
+	case domain.Stop, domain.Length, domain.ToolCalls, domain.Filtered:
+		return true
+	}
+	return false
+}
+
+func validData(d *domain.ProviderData) bool { return d.Provider != "" && json.Valid(d.Data) }
+
+func wireUsage(u domain.Usage) map[string]any {
+	usage := map[string]any{"prompt_tokens": u.Input, "completion_tokens": u.Output, "total_tokens": u.Total}
+	if u.CacheRead > 0 {
+		usage["prompt_tokens_details"] = map[string]int{"cached_tokens": u.CacheRead}
+	}
+	return usage
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

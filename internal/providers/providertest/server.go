@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -17,7 +18,7 @@ type Reply struct {
 	Status int
 	Header map[string]string
 	Body   string
-	Hang   bool // Never answers. The client must disconnect.
+	Hang   bool // Never finishes. The client must disconnect.
 }
 
 // Received is one request as the fixture server saw it.
@@ -55,6 +56,10 @@ func Serve(t *testing.T, route func(path string) Reply) *Server {
 
 		reply := route(r.URL.Path)
 		if reply.Hang {
+			if reply.Body != "" {
+				io.WriteString(w, reply.Body)
+				w.(http.Flusher).Flush()
+			}
 			<-r.Context().Done()
 			return
 		}
@@ -124,9 +129,9 @@ func Own(provider, data string) domain.Message {
 	return m
 }
 
-// Catalog checks the metadata of a hosted provider's models. It allows only
-// text, so enabling a feature is a deliberate change here as well.
-func Catalog(t *testing.T, p providers.Provider, models []string) {
+// Catalog checks the metadata of a hosted provider's models. The caller lists
+// the features, so that enabling one is a deliberate change there as well.
+func Catalog(t *testing.T, p providers.Provider, models []string, features domain.Capabilities) {
 	t.Helper()
 	if len(models) == 0 {
 		t.Error("no models")
@@ -138,11 +143,20 @@ func Catalog(t *testing.T, p providers.Provider, models []string) {
 		}
 		c := m.Capabilities
 		c.ContextWindow, c.MaxOutputTokens = 0, 0
-		if c != (domain.Capabilities{Text: true}) {
-			t.Errorf("%s offers unimplemented features: %+v", name, c)
+		if c != features {
+			t.Errorf("%s: got features %+v, want %+v", name, c, features)
 		}
 		if m.Deployment != domain.Remote || m.DataPolicy != domain.ThirdParty {
 			t.Errorf("%s: %s, %s", name, m.Deployment, m.DataPolicy)
 		}
 	}
+}
+
+// SSE encodes JSON values as server-sent events, each on one line.
+func SSE(values ...string) string {
+	var b strings.Builder
+	for _, v := range values {
+		b.WriteString("data: " + strings.ReplaceAll(v, "\n", "") + "\n\n")
+	}
+	return b.String()
 }

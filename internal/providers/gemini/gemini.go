@@ -3,6 +3,7 @@ package gemini
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -20,7 +21,12 @@ const (
 )
 
 // implemented lists what this adapter can translate so far.
-var implemented = domain.Capabilities{Text: true}
+var implemented = domain.Capabilities{Text: true, Streaming: true, Tools: true, ForcedTools: true}
+
+// placeholderSignature is Google's documented stand-in for a function call
+// whose signature is missing, because another model made the call or the client
+// dropped the provider data. Without any signature the API rejects the history.
+const placeholderSignature = "skip_thought_signature_validator"
 
 type Provider struct {
 	baseURL string
@@ -35,15 +41,42 @@ func New(baseURL, apiKey string) *Provider {
 
 func (*Provider) ID() string { return id }
 
-func (*Provider) Stream(context.Context, domain.Request) (providers.Stream, error) {
-	return nil, domain.ErrUnsupported
-}
-
 type request struct {
 	SystemInstruction *content         `json:"systemInstruction,omitempty"`
 	Contents          []any            `json:"contents"`
 	GenerationConfig  generationConfig `json:"generationConfig"`
 	Store             bool             `json:"store"` // Always false, overriding the project's request logging.
+	Tools             []tools          `json:"tools,omitempty"`
+	ToolConfig        *toolConfig      `json:"toolConfig,omitempty"`
+}
+
+type tools struct {
+	Declarations []declaration `json:"functionDeclarations"`
+}
+
+type declaration struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parametersJsonSchema"`
+}
+
+type toolConfig struct {
+	Calling struct {
+		Mode    string   `json:"mode"`
+		Allowed []string `json:"allowedFunctionNames,omitempty"`
+	} `json:"functionCallingConfig"`
+}
+
+type functionCall struct {
+	ID   string          `json:"id,omitempty"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+type functionResponse struct {
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Response map[string]string `json:"response"`
 }
 
 type generationConfig struct {
@@ -56,13 +89,17 @@ type content struct {
 }
 
 type part struct {
-	Text string `json:"text"`
+	Text      string            `json:"text,omitempty"`
+	Call      *functionCall     `json:"functionCall,omitempty"`
+	Result    *functionResponse `json:"functionResponse,omitempty"`
+	Signature string            `json:"thoughtSignature,omitempty"`
 }
 
 type responsePart struct {
-	Text             *string `json:"text"`
-	Thought          bool    `json:"thought"`
-	ThoughtSignature string  `json:"thoughtSignature"`
+	Text             *string       `json:"text"`
+	Thought          bool          `json:"thought"`
+	ThoughtSignature string        `json:"thoughtSignature"`
+	Call             *functionCall `json:"functionCall"`
 }
 
 type response struct {
@@ -81,56 +118,170 @@ type response struct {
 		Cached     int `json:"cachedContentTokenCount"`
 	} `json:"usageMetadata"`
 	ResponseID string `json:"responseId"`
+	Error      *struct {
+		Code int `json:"code"`
+	} `json:"error"` // Only inside a stream.
 }
 
 func (p *Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
-	model, err := providers.Check(ctx, p, r)
-	if err != nil {
-		return nil, err
-	}
-	body, err := encode(r)
+	body, err := p.encode(ctx, r)
 	if err != nil {
 		return nil, err
 	}
 	var resp response
-	if _, err := p.client.Post(ctx, p.baseURL+"/v1beta/models/"+model.Upstream+":generateContent", body, &resp); err != nil {
+	if _, err := p.client.Post(ctx, p.url(r)+":generateContent", body, &resp); err != nil {
 		return nil, err
 	}
-	return decode(r, resp)
+	var a answer
+	events, err := a.add(resp)
+	if err != nil {
+		return nil, err
+	}
+	var texts []string
+	var calls []domain.ToolCall
+	for _, e := range events {
+		if t := e.ToolCall; t != nil {
+			calls = append(calls, domain.ToolCall{ID: t.ID, Name: t.Name, Arguments: t.Arguments})
+		} else {
+			texts = append(texts, e.Text)
+		}
+	}
+	finish, state, err := a.finish()
+	if err != nil {
+		return nil, err
+	}
+	return upstream.Completion(r, texts, calls, finish, a.usage, state), nil
 }
 
-func encode(r domain.Request) (request, error) {
+func (p *Provider) Stream(ctx context.Context, r domain.Request) (domain.Stream, error) {
+	body, err := p.encode(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	s, err := p.client.Open(ctx, p.url(r)+":streamGenerateContent?alt=sse", body, upstream.SSE)
+	if err != nil {
+		return nil, err
+	}
+	// Every event is a partial response. None marks the end, so the answer
+	// ends with the HTTP response once a finish reason has arrived.
+	var a answer
+	next := func(data []byte) ([]domain.StreamEvent, error) {
+		var resp response
+		if a.held += len(data); a.held > upstream.MaxHeld || json.Unmarshal(data, &resp) != nil {
+			return nil, upstream.Malformed("")
+		}
+		if resp.Error != nil {
+			return nil, failure(resp.Error.Code)
+		}
+		return a.add(resp)
+	}
+	end := func() ([]domain.StreamEvent, error) {
+		if a.reason == "" {
+			return nil, nil
+		}
+		finish, state, err := a.finish()
+		if err != nil {
+			return nil, err
+		}
+		if finish == domain.Stop && a.calls > 0 {
+			finish = domain.ToolCalls
+		}
+		last := &domain.Finish{Reason: finish, Usage: a.usage}
+		if state != nil {
+			last.ProviderData = &domain.ProviderData{Provider: id, Data: state}
+		}
+		return []domain.StreamEvent{{Finish: last}}, nil
+	}
+	return s.Decode(next, end), nil
+}
+
+func (p *Provider) url(r domain.Request) string {
+	return p.baseURL + "/v1beta/models/" + r.Model.Upstream
+}
+
+func (p *Provider) encode(ctx context.Context, r domain.Request) (request, error) {
+	if _, err := providers.Check(ctx, p, r); err != nil {
+		return request{}, err
+	}
 	system, rest := upstream.SplitSystem(r.Messages)
 	body := request{Contents: []any{}, GenerationConfig: generationConfig{r.MaxTokens}}
 	if len(system) > 0 {
 		body.SystemInstruction = &content{Parts: parts(system)}
 	}
-	for _, m := range rest {
+	if len(r.Tools) > 0 {
+		var all tools
+		for _, t := range r.Tools {
+			all.Declarations = append(all.Declarations, declaration{t.Name, t.Description, t.Schema()})
+		}
+		body.Tools = []tools{all}
+		body.ToolConfig = encodeChoice(r.ToolChoice)
+	}
+	names := map[string]string{} // Results repeat the name of their function.
+	for i, m := range rest {
 		if upstream.IsSystem(m) {
 			return request{}, domain.ErrSystemOrder
 		}
-		if m.ProviderData != nil {
+		for _, c := range m.ToolCalls {
+			names[c.ID] = c.Name
+		}
+		switch {
+		case m.ProviderData != nil:
 			if !ownContent(m.ProviderData.Data) {
 				return request{}, domain.ErrMessages
 			}
 			body.Contents = append(body.Contents, m.ProviderData.Data)
-			continue
-		}
-		role := "user"
-		if m.Role == domain.Assistant {
-			role = "model"
-		}
-		if texts := upstream.Texts(m); len(texts) > 0 {
-			body.Contents = append(body.Contents, content{role, parts(texts)})
+		case m.Role == domain.Tool:
+			result := part{Result: &functionResponse{m.ToolCallID, names[m.ToolCallID], map[string]string{"output": strings.Join(upstream.Texts(m), "\n")}}}
+			// All results of one turn belong in one content.
+			if i > 0 && rest[i-1].Role == domain.Tool {
+				last := body.Contents[len(body.Contents)-1].(*content)
+				last.Parts = append(last.Parts, result)
+			} else {
+				body.Contents = append(body.Contents, &content{"user", []part{result}})
+			}
+		default:
+			c := &content{"user", parts(upstream.Texts(m))}
+			if m.Role == domain.Assistant {
+				c.Role = "model"
+			}
+			for j, call := range m.ToolCalls {
+				args, err := upstream.Object(call.Arguments)
+				if err != nil {
+					return request{}, err
+				}
+				p := part{Call: &functionCall{call.ID, call.Name, args}}
+				if j == 0 {
+					p.Signature = placeholderSignature
+				}
+				c.Parts = append(c.Parts, p)
+			}
+			if len(c.Parts) > 0 {
+				body.Contents = append(body.Contents, c)
+			}
 		}
 	}
 	return body, nil
 }
 
+func encodeChoice(c domain.ToolChoice) *toolConfig {
+	var config toolConfig
+	switch c.Mode {
+	case domain.ToolsNone:
+		config.Calling.Mode = "NONE"
+	case domain.ToolsRequired:
+		config.Calling.Mode = "ANY"
+	case domain.ToolNamed:
+		config.Calling.Mode, config.Calling.Allowed = "ANY", []string{c.Name}
+	default:
+		return nil
+	}
+	return &config
+}
+
 func parts(texts []string) []part {
 	var out []part
 	for _, text := range texts {
-		out = append(out, part{text})
+		out = append(out, part{Text: text})
 	}
 	return out
 }
@@ -148,7 +299,7 @@ func ownContent(data json.RawMessage) bool {
 	for _, p := range c.Parts {
 		for field := range p {
 			switch field {
-			case "text", "thought", "thoughtSignature":
+			case "text", "thought", "thoughtSignature", "functionCall":
 			default:
 				return false
 			}
@@ -157,28 +308,112 @@ func ownContent(data json.RawMessage) bool {
 	return true
 }
 
-func decode(r domain.Request, resp response) (*domain.Response, error) {
-	invalid := upstream.Malformed(resp.ResponseID)
-	var usage domain.Usage
+// answer collects one or more partial responses. It keeps the parts, because
+// signatures have to come back in place within the whole message.
+type answer struct {
+	id     string
+	parts  []heldPart
+	text   bool
+	calls  int
+	signed bool
+	reason string
+	usage  domain.Usage
+	held   int
+}
+
+type heldPart struct {
+	raw json.RawMessage
+	// plain joins adjacent fragments of unsigned text.
+	plain *strings.Builder
+}
+
+func (a *answer) add(resp response) ([]domain.StreamEvent, error) {
+	if resp.ResponseID != "" {
+		a.id = resp.ResponseID
+	}
+	invalid := upstream.Malformed(a.id)
 	if u := resp.Usage; u != nil {
-		usage = domain.Usage{
+		a.usage = domain.Usage{
 			Input: u.Prompt, Output: u.Candidates + u.Thoughts, Total: u.Total,
 			CacheRead: u.Cached, Source: domain.Reported,
 		}
 	}
-	if usage.Validate() != nil {
+	if a.usage.Validate() != nil || len(resp.Candidates) > 1 {
 		return nil, invalid
 	}
-	if len(resp.Candidates) == 0 && resp.PromptFeedback.BlockReason != "" {
-		return upstream.Completion(r, nil, domain.Filtered, usage, nil), nil
+	if len(resp.Candidates) == 0 {
+		if resp.PromptFeedback.BlockReason != "" {
+			a.reason = "SAFETY"
+		}
+		return nil, nil
 	}
-	if len(resp.Candidates) != 1 {
-		return nil, invalid
-	}
-
 	candidate := resp.Candidates[0]
+	if candidate.FinishReason != "" {
+		a.reason = candidate.FinishReason
+	}
+	var message struct {
+		Parts []json.RawMessage `json:"parts"`
+	}
+	if len(candidate.Content) > 0 && json.Unmarshal(candidate.Content, &message) != nil {
+		return nil, invalid
+	}
+	var events []domain.StreamEvent
+	for _, raw := range message.Parts {
+		var p responsePart
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &p) != nil || json.Unmarshal(raw, &fields) != nil {
+			return nil, invalid
+		}
+		a.signed = a.signed || p.ThoughtSignature != ""
+		switch {
+		case p.Thought:
+		case p.Call != nil:
+			if p.Call.Name == "" {
+				return nil, invalid
+			}
+			if p.Call.ID == "" {
+				// The result has to name its call, so both get this ID.
+				p.Call.ID = "call_" + rand.Text()
+				fields["functionCall"], _ = json.Marshal(p.Call)
+				raw, _ = json.Marshal(fields)
+			}
+			args := string(p.Call.Args)
+			if args == "" || args == "null" {
+				args = "{}"
+			}
+			events = append(events, upstream.CallEvent(domain.ToolCallDelta{Index: a.calls, ID: p.Call.ID, Name: p.Call.Name, Arguments: args})...)
+			a.calls++
+		case p.Text != nil:
+			a.text = true
+			events = append(events, upstream.TextEvent(*p.Text)...)
+			if len(fields) == 1 {
+				a.hold(*p.Text)
+				continue
+			}
+		case p.ThoughtSignature == "" || len(fields) > 1:
+			// Nothing else was requested, so it cannot be passed on. A
+			// signature can come in a part of its own.
+			return nil, invalid
+		}
+		a.parts = append(a.parts, heldPart{raw: raw})
+	}
+	return events, nil
+}
+
+func (a *answer) hold(text string) {
+	if text == "" {
+		return
+	}
+	if n := len(a.parts); n == 0 || a.parts[n-1].plain == nil {
+		a.parts = append(a.parts, heldPart{plain: &strings.Builder{}})
+	}
+	a.parts[len(a.parts)-1].plain.WriteString(text)
+}
+
+// finish returns the reason and, for a signed answer, the whole message.
+func (a *answer) finish() (domain.FinishReason, json.RawMessage, error) {
 	finish := domain.Unknown
-	switch candidate.FinishReason {
+	switch a.reason {
 	case "STOP":
 		finish = domain.Stop
 	case "MAX_TOKENS", "CONTINUATION":
@@ -186,44 +421,46 @@ func decode(r domain.Request, resp response) (*domain.Response, error) {
 	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
 		finish = domain.Filtered
 	case "":
-		return nil, invalid
+		return "", nil, upstream.Malformed(a.id)
 	}
-
-	var message struct {
+	if finish == domain.Stop && !a.text && a.calls == 0 {
+		return "", nil, upstream.Malformed(a.id)
+	}
+	if !a.signed {
+		return finish, nil, nil
+	}
+	message := struct {
+		Role  string            `json:"role"`
 		Parts []json.RawMessage `json:"parts"`
-	}
-	if len(candidate.Content) > 0 && json.Unmarshal(candidate.Content, &message) != nil {
-		return nil, invalid
-	}
-	var texts []string
-	signed := false
-	for _, raw := range message.Parts {
-		var p responsePart
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(raw, &p) != nil || json.Unmarshal(raw, &fields) != nil {
-			return nil, invalid
+	}{Role: "model"}
+	for _, p := range a.parts {
+		if p.plain != nil {
+			p.raw, _ = json.Marshal(part{Text: p.plain.String()})
 		}
-		if p.ThoughtSignature != "" {
-			signed = true
-		}
-		switch {
-		case p.Thought:
-		case p.Text != nil:
-			texts = append(texts, *p.Text)
-		case p.ThoughtSignature == "" || len(fields) > 1:
-			// Nothing but text was requested, so it cannot be passed on. A
-			// signature can come in a part of its own.
-			return nil, invalid
-		}
+		message.Parts = append(message.Parts, p.raw)
 	}
-	if len(texts) == 0 && finish == domain.Stop {
-		return nil, invalid
+	state, err := json.Marshal(message)
+	if err != nil {
+		return "", nil, upstream.Malformed(a.id)
 	}
-	var state json.RawMessage
-	if signed && ownContent(candidate.Content) {
-		state = candidate.Content
+	if !ownContent(state) {
+		return finish, nil, nil
 	}
-	return upstream.Completion(r, texts, finish, usage, state), nil
+	return finish, state, nil
+}
+
+// failure classifies an error sent inside a stream by its HTTP-like code.
+func failure(code int) error {
+	pe := &domain.ProviderError{Kind: domain.UpstreamFailure}
+	switch {
+	case code == http.StatusTooManyRequests:
+		pe.Kind, pe.Retryable = domain.RateLimited, true
+	case code == http.StatusGatewayTimeout:
+		pe.Kind, pe.Retryable = domain.Timeout, true
+	case code >= 500:
+		pe.Kind, pe.Retryable = domain.Unavailable, true
+	}
+	return pe
 }
 
 func classify(f upstream.Failure, pe *domain.ProviderError) error {

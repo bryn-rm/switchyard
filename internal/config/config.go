@@ -27,11 +27,23 @@ type Config struct {
 	// Load allows only on a loopback address. Never log it.
 	APIKey string
 
+	// Projects replaces APIKey with project keys.
+	Projects Projects
+
 	// Each provider is enabled by its key, or for Ollama by naming models.
 	// Never log the keys.
 	OpenAIKey, AnthropicKey, GeminiKey string
 	Ollama                             Ollama
 }
+
+// Projects configures shared use of the gateway. Load sets all fields or none.
+// Never log any of them, since the URLs can contain passwords.
+type Projects struct {
+	DatabaseURL, RedisURL string
+	AdminKey              string // Opens the management API.
+}
+
+func (p Projects) Enabled() bool { return p != Projects{} }
 
 // Ollama configures an optional self-hosted server.
 type Ollama struct {
@@ -103,8 +115,15 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("SWITCHYARD_FALLBACKS gives %q %d models, but SWITCHYARD_MAX_ATTEMPTS allows only %d calls", name, len(models), cfg.MaxAttempts)
 		}
 	}
+	if err := cfg.Projects.load(); err != nil {
+		return Config{}, err
+	}
 	cfg.APIKey = os.Getenv("SWITCHYARD_API_KEY")
-	if cfg.APIKey == "" {
+	if cfg.Projects.Enabled() {
+		if cfg.APIKey == cfg.Projects.AdminKey {
+			return Config{}, fmt.Errorf("SWITCHYARD_ADMIN_KEY must differ from SWITCHYARD_API_KEY, which clients may still have")
+		}
+	} else if cfg.APIKey == "" {
 		if !isLoopback(cfg.Addr) {
 			return Config{}, fmt.Errorf("SWITCHYARD_API_KEY is required unless SWITCHYARD_ADDR is a loopback address")
 		}
@@ -123,7 +142,7 @@ func Load() (Config, error) {
 		if !isToken(*p.target) {
 			return Config{}, fmt.Errorf("%s must be printable ASCII characters without spaces", p.name)
 		}
-		if *p.target != "" && cfg.APIKey == "" {
+		if *p.target != "" && cfg.APIKey == "" && !cfg.Projects.Enabled() {
 			return Config{}, fmt.Errorf("SWITCHYARD_API_KEY is required with %s, so that only authorized callers can spend from that account", p.name)
 		}
 	}
@@ -155,6 +174,20 @@ func parseFallbacks(value string) (map[string][]string, error) {
 		}
 	}
 	return chains, nil
+}
+
+func (p *Projects) load() error {
+	*p = Projects{DatabaseURL: os.Getenv("SWITCHYARD_DATABASE_URL"), RedisURL: os.Getenv("SWITCHYARD_REDIS_URL"), AdminKey: os.Getenv("SWITCHYARD_ADMIN_KEY")}
+	if !p.Enabled() {
+		return nil
+	}
+	if p.DatabaseURL == "" || p.RedisURL == "" || p.AdminKey == "" {
+		return fmt.Errorf("project keys need all of SWITCHYARD_DATABASE_URL, SWITCHYARD_REDIS_URL and SWITCHYARD_ADMIN_KEY")
+	}
+	if len(p.AdminKey) < minKeyLength || !isToken(p.AdminKey) {
+		return fmt.Errorf("SWITCHYARD_ADMIN_KEY must be at least %d printable ASCII characters without spaces", minKeyLength)
+	}
+	return nil
 }
 
 func (o *Ollama) load() error {

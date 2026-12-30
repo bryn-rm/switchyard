@@ -104,18 +104,24 @@ type attempt struct {
 	start   time.Time
 	begun   bool // A stream has sent its first event.
 	attrs   []slog.Attr
+	record  domain.Attempt
+	report  func(domain.Attempt) // May be nil.
 }
 
 var errAttemptTimeout = errors.New("attempt timed out")
 
 // start begins an attempt. A zero limit leaves only the request's deadline.
-func (e *Executor) start(ctx context.Context, req domain.Request, p permit, limit time.Duration, attrs ...slog.Attr) *attempt {
-	a := &attempt{Executor: e, request: ctx, permit: p, start: time.Now(), attrs: append([]slog.Attr{
+func (e *Executor) start(ctx context.Context, req domain.Request, number int, p permit, limit time.Duration, attrs ...slog.Attr) *attempt {
+	now := time.Now()
+	a := &attempt{Executor: e, request: ctx, permit: p, start: now, report: req.OnAttempt, record: domain.Attempt{
+		ID: req.AttemptID, Provider: req.Model.Provider, Model: req.Model.ID, Number: number, Started: now,
+	}, attrs: append([]slog.Attr{
 		slog.String("request_id", req.RequestID),
 		slog.String("attempt_id", req.AttemptID),
 		slog.String("provider", req.Model.Provider),
 		slog.String("model", req.Model.ID),
 		slog.Bool("stream", req.Stream),
+		slog.Int("attempt", number),
 	}, attrs...)}
 	a.ctx, a.cancel = context.WithCancelCause(ctx)
 	if limit > 0 {
@@ -136,19 +142,25 @@ func (a *attempt) begin() bool {
 	return true
 }
 
-func (a *attempt) log(level slog.Level, message string, attrs ...slog.Attr) {
+func (a *attempt) end(level slog.Level, message, outcome string, attrs ...slog.Attr) {
+	if a.report != nil {
+		a.record.Outcome, a.record.Finished = outcome, time.Now()
+		a.report(a.record)
+	}
 	a.attrs = append(a.attrs, slog.Int64("duration_ms", time.Since(a.start).Milliseconds()))
 	a.logger.LogAttrs(a.request, level, message, append(a.attrs, attrs...)...)
 }
 
 func (a *attempt) complete(u domain.Usage) {
 	a.health.settle(a.permit, working, "")
-	a.log(slog.LevelInfo, "attempt completed", tokens(u)...)
+	a.record.Usage = u
+	a.end(slog.LevelInfo, "attempt completed", domain.OutcomeCompleted, tokens(u)...)
 }
 
 // unusable fails an answer that ended for a reason the gateway does not know.
 // It cannot be delivered, but it has been paid for.
 func (a *attempt) unusable(u domain.Usage) error {
+	a.record.Usage = u
 	a.attrs = append(a.attrs, tokens(u)...)
 	return a.fail(&domain.ProviderError{Kind: domain.UpstreamFailure})
 }
@@ -166,13 +178,14 @@ func (a *attempt) fail(err error) error {
 		// Not retryable, since the same model would probably be as slow again.
 		err = &domain.ProviderError{Kind: domain.Timeout}
 	}
+	outcome := domain.Outcome(err)
 	err, attrs := classify(err)
 	v := a.judge(err)
 	if limited {
 		v = slow
 	}
 	a.health.settle(a.permit, v, kindOf(err))
-	a.log(slog.LevelWarn, "attempt failed", attrs...)
+	a.end(slog.LevelWarn, "attempt failed", outcome, attrs...)
 	return err
 }
 
@@ -248,6 +261,10 @@ func (s *stream) Next() (domain.StreamEvent, error) {
 			s.err = s.attempt.fail(err)
 		}
 		return domain.StreamEvent{}, s.err
+	}
+	s.attempt.record.Streamed += len(event.Text)
+	if c := event.ToolCall; c != nil {
+		s.attempt.record.Streamed += len(c.Name) + len(c.Arguments)
 	}
 	if event.Finish != nil && !s.ended {
 		s.ended = true

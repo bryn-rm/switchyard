@@ -4,8 +4,8 @@ Switchyard is a provider-agnostic LLM inference gateway in development.
 The gateway serves HTTP health probes and a subset of OpenAI chat
 completions with text, streaming and tool calls. Requests go to OpenAI, Anthropic, Gemini, a
 self-hosted Ollama server or a deterministic local mock. Only the mock is
-enabled by default, and it makes no external calls. Local PostgreSQL and
-Redis services are optional.
+enabled by default, and it makes no external calls. With PostgreSQL and Redis,
+several teams can share it through [project keys and limits](#projects-and-limits).
 
 The [architecture overview](docs/architecture/README.md) maps the running
 gateway to the planned design and links the decision records. See the
@@ -248,10 +248,82 @@ In another terminal with the same variable set, send the key.
 curl -i http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $SWITCHYARD_API_KEY"
 ```
 
-OpenAI clients send their `api_key` this way. This single shared key is a
-stopgap until project keys arrive in Phase 5. The gateway also refuses to
+OpenAI clients send their `api_key` this way. The gateway also refuses to
 start with a provider key but no gateway key, since anyone who could reach
 the port could spend from that account. Set it before forwarding the port.
+
+This single key suits one user. To share the gateway, use project keys.
+
+## Projects and limits
+
+An organization has teams, a team has projects, and each project has its own
+keys and limits. Projects need [PostgreSQL and Redis](#local-infrastructure). Setting these
+three variables turns them on, and `SWITCHYARD_API_KEY` is then ignored.
+
+```sh
+make infra-up
+export SWITCHYARD_DATABASE_URL="postgres://switchyard:$(cut -d= -f2 .env.postgres)@127.0.0.1:5432/switchyard?sslmode=disable"
+export SWITCHYARD_REDIS_URL=redis://127.0.0.1:6379
+export SWITCHYARD_ADMIN_KEY=$(openssl rand -hex 32)
+make migrate
+make run
+```
+
+Run `make migrate` (or `bin/gateway migrate`) again after every upgrade. In
+another terminal with the same admin key, create a project and a key. Each
+response has the `id` that the next request needs.
+
+```sh
+admin() { curl -s "http://127.0.0.1:8080/admin/v1/$1" -H "Authorization: Bearer $SWITCHYARD_ADMIN_KEY" -H 'Content-Type: application/json' "${@:2}"; }
+admin organizations -d '{"name":"Acme"}'
+admin teams -d '{"organization_id":"org_...","name":"Search"}'
+admin projects -d '{"team_id":"team_...","name":"ranking","requests_per_minute":60,"tokens_per_minute":100000,"concurrent_requests":10}'
+admin keys -d '{"project_id":"proj_...","name":"ci"}'
+```
+
+The last response contains the `key`, which starts with `sw_`. Use it as the
+`api_key` of an OpenAI client. It is shown only once, since the database holds
+just its hash.
+
+| Request | Effect |
+| --- | --- |
+| `GET` on `organizations`, `teams`, `projects` or `keys` | Lists all of them |
+| `POST` on the same paths | Creates one |
+| `PATCH /admin/v1/projects/{id}` | Replaces all three limits |
+| `DELETE /admin/v1/keys/{id}` | Revokes the key at once, on every replica |
+
+The admin key opens only `/admin/v1`, and project keys open only `/v1`.
+
+A project's limits cover all of its keys and all replicas that share the Redis
+server. A request over a limit gets 429 `project_limit_exceeded` with
+`Retry-After` and reaches no provider.
+
+- The limits per minute refill steadily and can be used up in one burst. A
+  request counts once, however many provider calls it needs.
+- Tokens are estimated before the request, from its size and its output limit,
+  or 1,000 tokens of output without one. Afterwards the real usage of every
+  provider call replaces the estimate. If it was higher, the project waits
+  longer for its next request. A stream that ends early reports no usage. It
+  counts as the estimate, or as what it had streamed if that is more.
+- A request that needs more tokens than the project gets per minute returns 400.
+- A request holds one of `concurrent_requests` until its answer is complete. If
+  a gateway crashes, its requests free their places shortly after
+  `SWITCHYARD_REQUEST_TIMEOUT` would have ended them.
+
+If PostgreSQL or Redis cannot be reached, requests get 503
+`gateway_unavailable` and are not sent to a provider. The gateway still starts,
+and the probes do not cover these services.
+
+PostgreSQL keeps a record of each request that was admitted, with the model,
+outcome, times and token counts of every provider call, but no content. These
+records are written after the answer, so a crash can lose the latest. They grow
+without limit for now. Shutdown may take up to 7 seconds longer than
+`SWITCHYARD_SHUTDOWN_TIMEOUT` to free permits and write records, so give the
+process that long before you kill it.
+
+Use `sslmode=verify-full` and a `rediss://` URL for services on other hosts.
+Give Redis the `noeviction` policy, since an evicted key resets a project's
+limits.
 
 ## Local infrastructure
 
@@ -304,12 +376,24 @@ request body arrives. A longer completion than `SWITCHYARD_SHUTDOWN_TIMEOUT`
 can be cut off during shutdown, so raise that too if it matters.
 `SWITCHYARD_MAX_ATTEMPTS` (3 by default, at most 10) and
 `SWITCHYARD_ATTEMPT_TIMEOUT` (30s, and at most half of the request timeout)
-control [recovery](#retries-and-fallback).
+control [recovery](#retries-and-fallback). `SWITCHYARD_DATABASE_URL`,
+`SWITCHYARD_REDIS_URL` and `SWITCHYARD_ADMIN_KEY` enable
+[projects](#projects-and-limits), and only work together.
 
 ## Development
 
 `make build` creates `bin/gateway`. Run `make fmt`, `make vet`, `make test`
 and `make race` before submitting changes. Race tests require cgo and a C compiler on Linux.
+
+### Integration tests
+
+`make test` needs no services. With `make infra-up` running, `make
+test-integration` checks the database, the limits and two gateway processes
+that share them. It creates temporary databases and leaves your data alone.
+
+The queries are in [queries.sql](internal/storage/postgres/queries.sql) and the tables in
+[migrations](internal/storage/postgres/migrations). Run `make generate` after changing either, which
+uses Docker to run sqlc. Add a migration rather than editing one that has been applied.
 
 ### Live provider tests
 

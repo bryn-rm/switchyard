@@ -16,8 +16,8 @@ connections and drains active requests up to the configured shutdown timeout.
 After the listener closes, a new probe may fail to connect.
 
 [Local PostgreSQL and Redis](../../docker-compose.yml) have their own health
-checks. The gateway has no clients for either service. Developers can start
-the gateway and run Go tests with both services stopped.
+checks. The gateway uses them only for [projects](#projects-and-admission). Developers can
+start the gateway and run Go unit tests with both services stopped.
 
 ### Request path
 
@@ -29,14 +29,31 @@ one or more attempts through their [provider adapters](#provider-adapters). `GET
 [domain](../../internal/domain/chat.go) has no transport dependencies.
 The gateway assigns request and attempt IDs separately, preserves the
 requested model and reports the resolved model. It logs one line per request
-and one per attempt, joined by request ID. An optional static key protects
-`/v1` and is mandatory off loopback or with any provider key. See the
+and one per attempt, joined by request ID. A static key or project keys protect
+`/v1`. One of them is mandatory off loopback or with any provider key. See the
 [supported request subset](../../README.md#try-a-chat-completion).
 
 For a streamed answer, the [HTTP layer](../../internal/api/stream.go) pulls one
 [canonical event](../../internal/domain/stream.go) at a time through execution
 from the adapter and writes it before asking for the next. Execution checks
 the order of events and logs the attempt when the stream ends.
+
+### Projects and admission
+
+With a database, a Redis server and an admin key configured, the gateway serves
+projects. [PostgreSQL](../../internal/storage/postgres/postgres.go) stores organizations, teams,
+projects with their limits and hashed keys. Every request looks up its key
+there. The [management API](../../internal/api/admin.go) under `/admin/v1` has a key of its own.
+
+The [admission gate](../../internal/admission/admission.go) stands between the HTTP layer and
+execution. It estimates a request's tokens, and one
+[Redis script](../../internal/admission/limiter.go) checks the project's requests, tokens and
+concurrency together. When the answer ends, the gate returns the permit,
+corrects the tokens with the usage of every attempt and records the request in
+PostgreSQL. If either service fails, no request is dispatched.
+
+A connection to either is opened when first needed. A separate command,
+`gateway migrate`, creates and updates the tables.
 
 ### Recovery from failures
 
@@ -61,13 +78,13 @@ one bounded JSON exchange or reads a [stream of events](../../internal/providers
 follows no redirects and turns failures into domain errors. Each hosted adapter has a catalog of models with limits, features,
 prices, deployment and data policy. The registry validates that metadata at
 startup without contacting anyone. Prices and data policy are recorded for
-routing and accounting, which do not exist yet.
+policy-based routing and accounting, which do not exist yet.
 
 ## Target architecture
 
-The following diagram shows the eventual request path. Project authentication,
-distributed admission, dynamic routing, accounting and the management API are
-future work.
+The following diagram shows the eventual request path. Dynamic routing, project
+routing policies, budgets and settlement are future work. So are the management
+endpoints for them.
 
 ```text
 Client
@@ -104,7 +121,7 @@ failures stop the request and which can start another attempt.
 | Provider adapter | Translate one upstream protocol, including errors and usage | No cross-provider routing, billing or hidden retries |
 
 These are responsibilities within one Go application. Create packages as
-concrete consumers appear. The future management API under `/admin/v1` shares
+concrete consumers appear. The management API under `/admin/v1` shares
 the process but uses separate admin authorization. A project inference key
 cannot confer management access. Scope policy, usage and budget records to
 the authenticated project.
@@ -135,6 +152,11 @@ streams.
 Execution retries, falls back along configured aliases and pauses failing
 models. Tests script the failures and run on simulated time.
 
+### Phase 5 implementation
+
+Project keys, shared limits and request records. [Integration tests](../../cmd/gateway/integration_test.go)
+run two gateways against real services, cut their connections and kill one.
+
 ## Architecture decision records
 
 Each record explains a design choice. The [current runtime](#what-runs-today)
@@ -150,6 +172,7 @@ is the reference for which features have shipped.
 | [0006 · Provider adapters](../adr/0006-provider-adapters.md) | Small HTTP adapters with a checked model catalog, and no provider SDKs |
 | [0007 · Streaming and tools](../adr/0007-streaming-and-tools.md) | Ordered events without read-ahead, and tool calls that are never executed |
 | [0008 · Retries and breakers](../adr/0008-retries-and-breakers.md) | Every fallback gets a chance, and failing models are paused |
+| [0009 · Projects and admission](../adr/0009-projects-and-admission.md) | Shared limits in one Redis script, keys checked on every request, and no service means no dispatch |
 
 When a decision changes, add a numbered record with context, decision,
 alternatives and consequences. Link the superseding record from the old one

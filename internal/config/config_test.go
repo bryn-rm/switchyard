@@ -20,7 +20,7 @@ func clearEnv(t *testing.T) {
 	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "")
 	t.Setenv("SWITCHYARD_ATTEMPT_TIMEOUT", "")
 	t.Setenv("SWITCHYARD_FALLBACKS", "")
-	for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_URL", "OLLAMA_MODELS", "OLLAMA_CONTEXT_WINDOW"} {
+	for _, name := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_URL", "OLLAMA_MODELS", "OLLAMA_CONTEXT_WINDOW", "DATABASE_URL", "REDIS_URL", "ADMIN_KEY"} {
 		t.Setenv("SWITCHYARD_"+name, "")
 	}
 }
@@ -142,5 +142,44 @@ func TestRecoverySettings(t *testing.T) {
 	t.Setenv("SWITCHYARD_MAX_ATTEMPTS", "1") // Turns recovery off.
 	if _, err := Load(); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestProjects(t *testing.T) {
+	names := []string{"SWITCHYARD_DATABASE_URL", "SWITCHYARD_REDIS_URL", "SWITCHYARD_ADMIN_KEY"}
+	admin := strings.Repeat("a", minKeyLength)
+	full := func(t *testing.T) {
+		clearEnv(t)
+		t.Setenv(names[0], "postgres://u:hunter2@db/x")
+		t.Setenv(names[1], "redis://:hunter2@redis")
+		t.Setenv(names[2], admin)
+	}
+	full(t)
+	// Project keys take the place of the gateway key everywhere.
+	t.Setenv("SWITCHYARD_ADDR", ":8080")
+	t.Setenv("SWITCHYARD_OPENAI_API_KEY", "openai-test")
+	cfg, err := Load()
+	want := Projects{DatabaseURL: "postgres://u:hunter2@db/x", RedisURL: "redis://:hunter2@redis", AdminKey: admin}
+	if err != nil || cfg.Projects != want || !cfg.Projects.Enabled() {
+		t.Errorf("got %+v, %v", cfg.Projects, err)
+	}
+	for _, name := range names {
+		full(t)
+		t.Setenv(name, "")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("without %s: %v", name, err)
+		}
+	}
+	for _, key := range []string{"short", admin + " "} {
+		full(t)
+		t.Setenv(names[2], key)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), names[2]) || strings.Contains(err.Error(), key) {
+			t.Errorf("admin key %q: %v", key, err)
+		}
+	}
+	full(t)
+	t.Setenv("SWITCHYARD_API_KEY", admin)
+	if _, err := Load(); err == nil {
+		t.Error("the old shared key became the admin key")
 	}
 }

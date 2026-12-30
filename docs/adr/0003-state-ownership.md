@@ -28,4 +28,5 @@ Two stores require separate failure handling. When a required check fails,
 stop dispatch and release concurrency permits. Keep reservations for any
 attempt whose cost remains unknown. A Redis reset cannot erase a PostgreSQL
 liability. Spending guarantees depend on conservative bounds and accurate
-prices. See the [failure example](../architecture/contracts.md#worked-failure-case).
+prices. [ADR 0009](0009-projects-and-admission.md) describes admission and the
+first tables. See the [failure example](../architecture/contracts.md#worked-failure-case).

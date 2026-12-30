@@ -4,8 +4,9 @@ These requirements cover the [current and planned request paths](README.md).
 The gateway implements one text completion per request, streamed or not,
 with tool calls and a configurable execution deadline that starts once the
 body is read. The registry resolves an exact ID or an alias with its chain of
-models once. The retry and fallback rules below apply today. Admission,
-budget and settlement rules apply once those capabilities are introduced.
+models once. The retry and fallback rules below apply today, and so do the
+admission rules when projects are enabled. Budget and settlement rules apply
+once those capabilities are introduced.
 
 ## One request, multiple attempts
 
@@ -30,6 +31,8 @@ An upstream request ID, when supplied, is separate from both gateway IDs.
 | Finish reason | Normal stop, length limit, tool calls, filtering or unknown outcome | An unknown upstream reason must never become a normal stop by default. |
 | Usage | Input, output and total tokens when available, cached input portions, plus whether counts are reported, estimated or unknown | Reject negative counts. Input includes cached tokens. Missing usage cannot establish zero cost. |
 | Stream event | A text fragment, a tool call fragment with its index, or the outcome with finish reason, usage and provider data | Calls start in index order with an ID and name. Emit one outcome and no further events. A stream that ends without one has failed. |
+| Caller | Project, key and the project's limits | Comes only from the key that authenticated the request. Limits, permits and records use this project alone. |
+| Attempt record | Attempt ID, number, model, outcome, times and usage | Report each attempt once, when it ends, with the bytes it streamed. Unknown usage stays unknown and is never stored as zero. |
 | Provider error | Stable category, safe description, retry information and optional upstream correlation ID | Keep credentials, raw responses and provider-specific error types out of public errors. |
 
 Representing a feature in the domain does not enable it at the HTTP boundary.
@@ -80,7 +83,9 @@ Adapters must never write to an HTTP response writer.
 | Condition | Required action |
 | --- | --- |
 | Invalid request, denied access or no eligible model | Reject before inference. Keep validation, authorization and capability errors distinguishable. |
-| Shared admission required and Redis unavailable | Fail closed. Do not dispatch using a replica-local allowance. |
+| Unknown or revoked project key | Reject with 401 before reading the body. |
+| Project over a limit | Reject with 429 and the time to wait. Take nothing from any limit. |
+| Key lookup or shared admission required, and PostgreSQL or Redis unavailable | Fail closed with 503. Do not dispatch using a cached key or a replica-local allowance. |
 | Budget required and reservation denied or unconfirmed | Stop before dispatch. Release any acquired concurrency permit. |
 | Connection failure, upstream 429, 5xx or timeout | Retry with backoff and jitter while time and spare attempts remain, then use the next model. |
 | The attempt's own time limit passed | Use the next model. Do not repeat the slow one or count a failure against it. |
@@ -105,8 +110,15 @@ and the reason for each selection or rejection.
 
 ## Cleanup and reconciliation
 
-- Release concurrency permits on all exits. Expiry covers a crashed worker.
-  Reconcile estimated token consumption with observed usage when available.
+- Release concurrency permits on all exits, before the client can see that the
+  answer is complete. Expiry covers a crashed worker.
+- Reconcile estimated token consumption with the usage of all attempts. An
+  attempt with unknown usage counts as the whole estimate, or as the output it
+  streamed if that is more. It counts as nothing if the provider refused it or
+  was unavailable before any output. This applies to rate limits, not to money.
+- Settle admission even if the client has left or the gateway is shutting down.
+  If that fails, try again only while the permit exists. In the end, the
+  estimate stands and the permit expires.
 - Reserve a conservative maximum cost atomically before billable work.
   Use fixed-precision amounts and versioned prices. Settle each attempt
   idempotently and release only the unused portion of its reservation.

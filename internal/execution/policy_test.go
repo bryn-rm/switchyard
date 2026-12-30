@@ -724,3 +724,47 @@ func TestSingleTrial(t *testing.T) {
 		}
 	})
 }
+
+func TestAttemptReports(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			e, _, _ := scenario(3, map[string]script{"p/a": {{err: fault(domain.Unavailable)}, {err: errors.New("odd")}}, "q/b": {ok}}, "p/a", "q/b")
+			var got []domain.Attempt
+			r := request()
+			r.Stream, r.OnAttempt = streamed, func(a domain.Attempt) { got = append(got, a) }
+			if streamed {
+				_, s, err := e.Stream(t.Context(), r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for err == nil {
+					_, err = s.Next()
+				}
+				s.Close()
+			} else if _, err := e.Complete(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+			want := []struct{ model, outcome string }{{"p/a", "unavailable"}, {"p/a", "unclassified"}, {"q/b", "completed"}}
+			if len(got) != len(want) {
+				t.Fatalf("stream %v: %+v", streamed, got)
+			}
+			ids := map[string]bool{}
+			for i, a := range got {
+				ids[a.ID] = true
+				if a.Number != i+1 || a.Model != want[i].model || a.Provider != want[i].model[:1] || a.Outcome != want[i].outcome || a.Started.IsZero() || a.Finished.Before(a.Started) {
+					t.Errorf("stream %v, attempt %d: %+v", streamed, i+1, a)
+				}
+			}
+			bytes := 0
+			if streamed {
+				bytes = 1
+			}
+			if got[0].Streamed != 0 || got[2].Streamed != bytes {
+				t.Errorf("stream %v: %d and %d bytes streamed", streamed, got[0].Streamed, got[2].Streamed)
+			}
+			if len(ids) != 3 || got[0].Usage.Source != domain.UsageUnknown {
+				t.Errorf("stream %v: %+v", streamed, got)
+			}
+		})
+	}
+}

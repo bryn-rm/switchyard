@@ -20,6 +20,12 @@ type Request struct {
 	ToolChoice           ToolChoice
 	// SerialTools limits the answer to one tool call at a time.
 	SerialTools bool
+
+	// Caller is nil without projects.
+	Caller *Caller
+	// OnAttempt, if set, receives every attempt as it ends. It is called before
+	// the attempt's result is returned, and never for two at once.
+	OnAttempt func(Attempt)
 }
 
 type Role string

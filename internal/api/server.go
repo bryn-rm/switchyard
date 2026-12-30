@@ -27,8 +27,13 @@ type Options struct {
 	Completer Completer
 	Models    func() map[string]domain.Model
 	Logger    *slog.Logger
-	// APIKey is required from /v1 callers unless it is empty.
+	// APIKey is the one key for /v1. Empty disables authentication. Projects
+	// replaces it.
 	APIKey string
+	// Projects enables project keys on /v1 and the management API, which only
+	// AdminKey opens. Nil disables both.
+	Projects Projects
+	AdminKey string
 	// RequestTimeout bounds inference after the request body has been read.
 	RequestTimeout time.Duration
 }
@@ -45,13 +50,21 @@ func NewHandler(o Options) http.Handler {
 func (s server) routes() http.Handler {
 	mux := http.NewServeMux()
 	registerProbes(mux, s.Ready)
-	mux.HandleFunc("/v1/chat/completions", s.handle(http.MethodPost, s.chat))
-	mux.HandleFunc("/v1/models", s.handle(http.MethodGet, s.models))
-	mux.HandleFunc("/v1/", s.handle("", func(x *exchange, _ *http.Request) {
-		x.error(404, "invalid_request_error", "not_found", "Unknown API endpoint.")
-	}))
+	mux.HandleFunc("/v1/chat/completions", s.handle(s.authorize, methods{"POST": s.chat}))
+	mux.HandleFunc("/v1/models", s.handle(s.authorize, methods{"GET": s.models}))
+	mux.HandleFunc("/v1/", s.handle(s.authorize, unknown))
+	if s.Projects != nil {
+		s.registerAdmin(mux)
+	}
 	return mux
 }
+
+// methods maps HTTP methods to handlers. An empty one accepts any.
+type methods map[string]func(*exchange, *http.Request)
+
+var unknown = methods{"": func(x *exchange, _ *http.Request) {
+	x.error(404, "invalid_request_error", "not_found", "Unknown API endpoint.")
+}}
 
 // codeAborted is only logged. It marks a handler that panicked.
 const codeAborted = "aborted"
@@ -65,6 +78,8 @@ type exchange struct {
 	internal       error  // Unexpected gateway error, never sent to the client.
 	interrupted    bool   // Failed after a 200 status, other than by the client leaving.
 	requestedModel string
+	caller         *domain.Caller // Set by project keys.
+	resource       string         // ID that a management request created or changed.
 }
 
 func (x *exchange) WriteHeader(status int) {
@@ -77,35 +92,72 @@ func (x *exchange) WriteHeader(status int) {
 // Unwrap lets http.ResponseController reach the connection.
 func (x *exchange) Unwrap() http.ResponseWriter { return x.ResponseWriter }
 
-// handle assigns the request ID, authenticates and logs every /v1 request.
-// An empty method accepts any.
-func (s server) handle(method string, next func(*exchange, *http.Request)) http.HandlerFunc {
+// authTimeout bounds the lookup of a key.
+const authTimeout = 2 * time.Second
+
+// handle assigns the request ID, authorizes and logs every API request.
+func (s server) handle(authorize func(*exchange, *http.Request) error, m methods) http.HandlerFunc {
+	allow := strings.Join(slices.Sorted(maps.Keys(m)), ", ")
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		x := &exchange{ResponseWriter: w, id: rand.Text()}
 		x.Header().Set("X-Request-ID", x.id)
 		defer func() { s.log(r, x, time.Since(start)) }()
-		switch {
-		case !s.authorized(r):
-			x.Header().Set("WWW-Authenticate", "Bearer")
-			x.error(401, "authentication_error", "invalid_api_key", "Missing or incorrect API key.")
-		case method != "" && r.Method != method:
-			x.Header().Set("Allow", method)
-			x.error(405, "invalid_request_error", "method_not_allowed", "Use "+method+" for this endpoint.")
-		default:
-			next(x, r)
+		if err := authorize(x, r); err != nil {
+			x.fail(err)
+			return
 		}
+		next := m[r.Method]
+		if next == nil {
+			next = m[""]
+		}
+		if next == nil {
+			x.Header().Set("Allow", allow)
+			x.error(405, "invalid_request_error", "method_not_allowed", "Use "+allow+" for this endpoint.")
+			return
+		}
+		next(x, r)
 	}
 }
 
-func (s server) authorized(r *http.Request) bool {
-	if s.APIKey == "" {
-		return true
+// authorize admits callers to /v1. A project key also names its project.
+func (s server) authorize(x *exchange, r *http.Request) error {
+	if s.Projects == nil {
+		if s.APIKey == "" {
+			return nil
+		}
+		return matchKey(r, s.APIKey)
 	}
+	key, ok := bearer(r)
+	if !ok {
+		return domain.ErrInvalidKey
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), authTimeout)
+	defer cancel()
+	caller, err := s.Projects.Authenticate(ctx, key)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+		return err
+	}
+	x.caller = &caller
+	return nil
+}
+
+func bearer(r *http.Request) (string, bool) {
 	scheme, key, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	return key, strings.EqualFold(scheme, "Bearer")
+}
+
+func matchKey(r *http.Request, want string) error {
+	key, ok := bearer(r)
 	// Hashing first keeps the comparison independent of the key's length.
-	got, want := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(s.APIKey))
-	return strings.EqualFold(scheme, "Bearer") && subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	a, b := sha256.Sum256([]byte(key)), sha256.Sum256([]byte(want))
+	if !ok || want == "" || subtle.ConstantTimeCompare(a[:], b[:]) != 1 {
+		return domain.ErrInvalidKey
+	}
+	return nil
 }
 
 func (s server) log(r *http.Request, x *exchange, elapsed time.Duration) {
@@ -125,6 +177,12 @@ func (s server) log(r *http.Request, x *exchange, elapsed time.Duration) {
 	if m := x.requestedModel; m != "" {
 		// Client-supplied, so bound its size.
 		attrs = append(attrs, slog.String("requested_model", strings.ToValidUTF8(m[:min(len(m), 100)], "")))
+	}
+	if c := x.caller; c != nil {
+		attrs = append(attrs, slog.String("project_id", c.ProjectID), slog.String("key_id", c.KeyID))
+	}
+	if x.resource != "" {
+		attrs = append(attrs, slog.String("resource_id", x.resource))
 	}
 	if x.code != "" {
 		attrs = append(attrs, slog.String("error_code", x.code))

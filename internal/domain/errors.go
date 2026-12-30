@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // RequestError is a rejection the client can correct. Its text is fixed and
 // suitable for client responses.
@@ -22,7 +25,29 @@ const (
 	ErrMaxTokens     RequestError = "output token limit must be positive and within model limits"
 	ErrContextLength RequestError = "request exceeds the model context window"
 	ErrUnsupported   RequestError = "requested feature is not supported"
+	ErrTokenLimit    RequestError = "the prompt and output limit need more tokens than the project may use per minute"
+	ErrName          RequestError = "name must be 1 to 100 characters without control characters or surrounding spaces"
+	ErrLimits        RequestError = "requests_per_minute, tokens_per_minute and concurrent_requests must be from 1 to 1000000000"
 )
+
+var (
+	// ErrInvalidKey rejects a caller whose key is unknown or revoked.
+	ErrInvalidKey = errors.New("invalid key")
+	// ErrNotFound and ErrConflict answer management requests.
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("already exists")
+	// ErrStateUnavailable means that access or limits could not be checked, so
+	// the request must not go ahead.
+	ErrStateUnavailable = errors.New("gateway state unavailable")
+)
+
+// LimitError refuses a request that is over one of its project's limits.
+type LimitError struct {
+	Limit      string // requests, tokens or concurrency
+	RetryAfter time.Duration
+}
+
+func (e *LimitError) Error() string { return "project limit reached: " + e.Limit }
 
 type ErrorKind string
 

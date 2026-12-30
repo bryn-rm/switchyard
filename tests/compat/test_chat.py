@@ -30,7 +30,8 @@ class GatewayTest(unittest.TestCase):
         binary = Path(__file__).resolve().parents[2] / "bin" / "gateway"
         cls.server = subprocess.Popen(
             [binary],
-            env={**os.environ, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info", "SWITCHYARD_API_KEY": API_KEY, **cls.settings},
+            # Settings and keys from the developer's shell must not reach it.
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("SWITCHYARD_")}, "SWITCHYARD_ADDR": "127.0.0.1:0", "SWITCHYARD_LOG_LEVEL": "info", "SWITCHYARD_API_KEY": API_KEY, **cls.settings},
             stderr=subprocess.PIPE,
             text=True,
         )

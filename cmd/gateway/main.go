@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bryn-rm/switchyard/internal/admission"
 	"github.com/bryn-rm/switchyard/internal/api"
 	"github.com/bryn-rm/switchyard/internal/config"
 	"github.com/bryn-rm/switchyard/internal/execution"
@@ -24,9 +25,14 @@ import (
 	"github.com/bryn-rm/switchyard/internal/providers/ollama"
 	"github.com/bryn-rm/switchyard/internal/providers/openai"
 	"github.com/bryn-rm/switchyard/internal/registry"
+	"github.com/bryn-rm/switchyard/internal/storage/postgres"
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		command(os.Args[1:])
+		return
+	}
 	cfg, err := config.Load()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	if err != nil {
@@ -43,24 +49,63 @@ func main() {
 	}
 }
 
+// command runs "migrate", which needs only the database URL.
+func command(args []string) {
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if len(args) != 1 || args[0] != "migrate" {
+		logger.Error("unknown command, expected migrate or nothing")
+		os.Exit(2)
+	}
+	url := os.Getenv("SWITCHYARD_DATABASE_URL")
+	if url == "" {
+		logger.Error("SWITCHYARD_DATABASE_URL is required")
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := postgres.Migrate(ctx, url, logger); err != nil {
+		logger.Error("migration failed", "error", err)
+		os.Exit(1)
+	}
+}
+
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	models, err := register(cfg)
 	if err != nil {
 		return err
+	}
+	executor := execution.New(models, logger, execution.Options{MaxAttempts: cfg.MaxAttempts, AttemptTimeout: cfg.AttemptTimeout})
+	options := api.Options{
+		Ready:          func() bool { return ctx.Err() == nil },
+		Completer:      executor,
+		Models:         models.Models,
+		Logger:         logger,
+		APIKey:         cfg.APIKey,
+		RequestTimeout: cfg.RequestTimeout,
+	}
+	finish := func() {}
+	if p := cfg.Projects; p.Enabled() {
+		// Neither connects yet. Requests are refused until both answer.
+		store, err := postgres.Open(p.DatabaseURL)
+		if err != nil {
+			return fmt.Errorf("SWITCHYARD_DATABASE_URL: %w", err)
+		}
+		defer store.Close()
+		limiter, err := admission.OpenLimiter(p.RedisURL)
+		if err != nil {
+			return fmt.Errorf("SWITCHYARD_REDIS_URL: %w", err)
+		}
+		defer limiter.Close()
+		gate := admission.New(executor, limiter, store, logger, cfg.RequestTimeout)
+		options.Completer, options.Projects, options.AdminKey = gate, store, p.AdminKey
+		finish = gate.Close
 	}
 	ln, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	srv := &http.Server{
-		Handler: api.NewHandler(api.Options{
-			Ready:          func() bool { return ctx.Err() == nil },
-			Completer:      execution.New(models, logger, execution.Options{MaxAttempts: cfg.MaxAttempts, AttemptTimeout: cfg.AttemptTimeout}),
-			Models:         models.Models,
-			Logger:         logger,
-			APIKey:         cfg.APIKey,
-			RequestTimeout: cfg.RequestTimeout,
-		}),
+		Handler: api.NewHandler(options),
 		// Defaults for the probes. Chat completions set their own deadlines.
 		ReadTimeout:       10 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -69,10 +114,15 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 	logger.Info("gateway listening", "addr", ln.Addr().String())
-	if cfg.APIKey == "" {
+	switch {
+	case cfg.Projects.Enabled() && cfg.APIKey != "":
+		logger.Warn("SWITCHYARD_API_KEY is ignored, since project keys are enabled")
+	case !cfg.Projects.Enabled() && cfg.APIKey == "":
 		logger.Warn("authentication disabled, set SWITCHYARD_API_KEY to require a key")
 	}
-	return serve(ctx, srv, ln, cfg.ShutdownTimeout, logger)
+	err = serve(ctx, srv, ln, cfg.ShutdownTimeout, logger)
+	finish() // Requests that a forced shutdown cut off still settle.
+	return err
 }
 
 // register lists the configured providers' models without contacting any

@@ -215,7 +215,7 @@ func (s server) chat(x *exchange, r *http.Request) {
 		x.fail(err)
 		return
 	}
-	req.RequestID = x.id
+	req.RequestID, req.Caller = x.id, x.caller
 	ctx, cancel := context.WithTimeout(r.Context(), s.RequestTimeout)
 	defer cancel()
 	if req.Stream {

@@ -75,7 +75,7 @@ func (e *Executor) run(ctx context.Context, req domain.Request, try func(*attemp
 			} else if after != "" {
 				trigger = "fallback"
 			}
-			attrs := []slog.Attr{slog.Int("attempt", attempts), slog.String("trigger", trigger)}
+			attrs := []slog.Attr{slog.String("trigger", trigger)}
 			if after != "" {
 				attrs = append(attrs, slog.String("after", after))
 			}
@@ -84,7 +84,7 @@ func (e *Executor) run(ctx context.Context, req domain.Request, try func(*attemp
 			r.Model = c.Model
 			r.AttemptID = rand.Text()
 			r.Messages = ownProviderData(req.Messages, c.Model.Provider)
-			err = try(e.start(ctx, r, p, limit, attrs...), r, c.Provider)
+			err = try(e.start(ctx, r, attempts, p, limit, attrs...), r, c.Provider)
 			if err == nil {
 				return nil
 			}

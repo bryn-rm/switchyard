@@ -157,8 +157,10 @@ func (r *replica) call(key, method, path string, body any) (int, http.Header, ma
 		return 0, nil, nil // The replica was killed.
 	}
 	defer resp.Body.Close()
+	// Decoding stops early in a stream, and closing it then would cancel it.
+	answer, _ := io.ReadAll(resp.Body)
 	var got map[string]any
-	json.NewDecoder(resp.Body).Decode(&got)
+	json.Unmarshal(answer, &got)
 	return resp.StatusCode, resp.Header, got
 }
 

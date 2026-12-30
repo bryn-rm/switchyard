@@ -105,15 +105,28 @@ type response struct {
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
 	} `json:"incomplete_details"`
-	Usage *struct {
-		Input        int `json:"input_tokens"`
-		InputDetails struct {
-			Cached     int `json:"cached_tokens"`
-			CacheWrite int `json:"cache_write_tokens"`
-		} `json:"input_tokens_details"`
-		Output int `json:"output_tokens"`
-		Total  int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage *usageCounts `json:"usage"`
+}
+
+type usageCounts struct {
+	Input        int `json:"input_tokens"`
+	InputDetails struct {
+		Cached     int `json:"cached_tokens"`
+		CacheWrite int `json:"cache_write_tokens"`
+	} `json:"input_tokens_details"`
+	Output int `json:"output_tokens"`
+	Total  int `json:"total_tokens"`
+}
+
+func (u *usageCounts) canonical() domain.Usage {
+	if u == nil {
+		return domain.Usage{}
+	}
+	return domain.Usage{
+		Input: u.Input, Output: u.Output, Total: u.Total,
+		CacheRead: u.InputDetails.Cached, CacheWrite: u.InputDetails.CacheWrite,
+		Source: domain.Reported,
+	}
 }
 
 func (p *Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
@@ -231,86 +244,102 @@ func ownItems(data json.RawMessage) ([]any, error) {
 }
 
 func decode(r domain.Request, resp response, upstreamID string) (*domain.Response, error) {
-	var finish domain.FinishReason
+	finish, err := outcome(resp, upstreamID)
+	if err != nil {
+		return nil, err
+	}
+	out, ok := readOutput(resp.Output)
+	if !ok || len(out.texts) == 0 && len(out.calls) == 0 && finish == domain.Stop {
+		return nil, upstream.Malformed(upstreamID)
+	}
+	if out.refused {
+		finish = domain.Filtered
+	}
+	var state json.RawMessage
+	if out.stateful {
+		if state, err = json.Marshal(resp.Output); err != nil {
+			return nil, upstream.Malformed(upstreamID)
+		}
+	}
+	counts := resp.Usage.canonical()
+	if counts.Validate() != nil {
+		return nil, upstream.Malformed(upstreamID)
+	}
+	return upstream.Completion(r, out.texts, out.calls, finish, counts, state), nil
+}
+
+// outcome reads how the response ended, whatever it contains.
+func outcome(resp response, upstreamID string) (domain.FinishReason, error) {
 	switch resp.Status {
 	case "completed":
-		finish = domain.Stop
+		return domain.Stop, nil
 	case "incomplete":
-		finish = domain.Unknown
 		if d := resp.IncompleteDetails; d != nil && d.Reason == "max_output_tokens" {
-			finish = domain.Length
+			return domain.Length, nil
 		} else if d != nil && d.Reason == "content_filter" {
-			finish = domain.Filtered
+			return domain.Filtered, nil
 		}
+		return domain.Unknown, nil
 	case "failed":
 		code := ""
 		if resp.Error != nil {
 			code = resp.Error.Code
 		}
-		return nil, failure(code, upstreamID)
-	default:
-		return nil, upstream.Malformed(upstreamID)
+		return "", failure(code, upstreamID)
 	}
+	return "", upstream.Malformed(upstreamID)
+}
 
-	var texts []string
-	var calls []domain.ToolCall
+type output struct {
+	texts   []string
+	calls   []domain.ToolCall
+	refused bool
 	// Reasoning must come back for later turns, and so must the label that
 	// separates commentary before a tool call from the final answer.
-	stateful := false
-	for _, raw := range resp.Output {
+	stateful bool
+}
+
+// readOutput separates the answer's items. It is not ok if one is invalid or
+// was not requested, since that cannot be passed on.
+func readOutput(items []json.RawMessage) (out output, ok bool) {
+	for _, raw := range items {
 		var it item
 		if json.Unmarshal(raw, &it) != nil {
-			return nil, upstream.Malformed(upstreamID)
+			return output{}, false
 		}
 		switch it.Type {
 		case "reasoning":
-			stateful = true
+			out.stateful = true
 		case "function_call":
 			if it.CallID == "" || it.Name == "" {
-				return nil, upstream.Malformed(upstreamID)
+				return output{}, false
 			}
-			calls = append(calls, domain.ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments})
+			out.calls = append(out.calls, domain.ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments})
 		case "message":
-			stateful = stateful || it.Phase == "commentary"
-			for _, c := range it.Content {
-				switch c.Type {
-				case "output_text":
-					texts = append(texts, c.Text)
-				case "refusal":
-					texts = append(texts, c.Refusal)
-					finish = domain.Filtered
-				default:
-					return nil, upstream.Malformed(upstreamID)
-				}
+			out.stateful = out.stateful || it.Phase == "commentary"
+			if !out.addMessage(it) {
+				return output{}, false
 			}
 		default:
-			// Nothing else was requested, so it cannot be passed on.
-			return nil, upstream.Malformed(upstreamID)
+			return output{}, false
 		}
 	}
-	if len(texts) == 0 && len(calls) == 0 && finish == domain.Stop {
-		return nil, upstream.Malformed(upstreamID)
-	}
-	var state json.RawMessage
-	if stateful {
-		data, err := json.Marshal(resp.Output)
-		if err != nil {
-			return nil, upstream.Malformed(upstreamID)
-		}
-		state = data
-	}
-	var usage domain.Usage
-	if u := resp.Usage; u != nil {
-		usage = domain.Usage{
-			Input: u.Input, Output: u.Output, Total: u.Total,
-			CacheRead: u.InputDetails.Cached, CacheWrite: u.InputDetails.CacheWrite,
-			Source: domain.Reported,
+	return out, true
+}
+
+func (o *output) addMessage(it item) bool {
+	for _, c := range it.Content {
+		switch c.Type {
+		case "output_text":
+			o.texts = append(o.texts, c.Text)
+		case "refusal":
+			o.texts = append(o.texts, c.Refusal)
+			o.refused = true
+		default:
+			return false
 		}
 	}
-	if usage.Validate() != nil {
-		return nil, upstream.Malformed(upstreamID)
-	}
-	return upstream.Completion(r, texts, calls, finish, usage, state), nil
+	return true
 }
 
 // failure classifies an error reported after a successful HTTP status.

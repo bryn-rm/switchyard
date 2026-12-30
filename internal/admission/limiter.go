@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
+	"github.com/bryn-rm/switchyard/internal/wait"
 )
 
 // concurrencyDelay is a guess, since nobody knows when a request will finish.
@@ -74,25 +76,42 @@ end
 return {'', 0}
 `)
 
-// settle ends a permit and corrects the buckets. The token bucket can go below
+// giveBack ends a permit and corrects the buckets. The token bucket can go below
 // zero, which delays the project's next requests. The request may have started
 // under other limits than the project has now, so the bucket's own ones count.
-//
-// A retry says "held". It changes nothing without the permit, since then an
-// earlier command has settled the request after all, or never admitted it.
-var settle = redis.NewScript(buckets + `
-if redis.call('ZREM', KEYS[2], ARGV[3]) == 0 and ARGV[6] == 'held' then
-  return 0
-end
+const giveBack = buckets + `
+redis.call('ZREM', KEYS[2], ARGV[3])
 refill(tonumber(saved[4]) or tonumber(ARGV[1]), tonumber(saved[5]) or tonumber(ARGV[2]))
 tokens = math.min(tpm, tokens + tonumber(ARGV[4]))
 requests = math.min(rpm, requests + tonumber(ARGV[5]))
 save()
 return 1
-`)
+`
+
+var (
+	settle = redis.NewScript(giveBack)
+	// settleHeld changes nothing without the permit, since then an earlier
+	// command has settled the request after all, or never admitted it.
+	settleHeld = redis.NewScript(`
+if not redis.call('ZSCORE', KEYS[2], ARGV[3]) then
+  return 0
+end
+` + giveBack)
+)
+
+// refund is what a request returns to the buckets, or takes if negative.
+type refund struct{ tokens, requests int }
 
 // Limiter keeps the limits that all replicas share in Redis.
-type Limiter struct{ client *redis.Client }
+type Limiter struct {
+	client *redis.Client
+	pauses []time.Duration // Before each background try.
+
+	mu      sync.Mutex      // Guards the start of retries against Close.
+	closing context.Context // Ends with Close, and the retries with it.
+	stop    context.CancelFunc
+	retries sync.WaitGroup
+}
 
 // silent drops the client's own log lines, which are not structured. Its errors
 // are returned as well.
@@ -114,10 +133,19 @@ func OpenLimiter(url string) (*Limiter, error) {
 	o.DialerRetries = 1
 	o.DisableIdentity = true
 	o.MaintNotificationsConfig = &maintnotifications.Config{Mode: maintnotifications.ModeDisabled}
-	return &Limiter{redis.NewClient(o)}, nil
+	l := &Limiter{client: redis.NewClient(o), pauses: retryPauses}
+	l.closing, l.stop = context.WithCancel(context.Background())
+	return l, nil
 }
 
-func (l *Limiter) Close() error { return l.client.Close() }
+// Close gives up on requests that are still not settled. Their permits expire.
+func (l *Limiter) Close() error {
+	l.mu.Lock()
+	l.stop()
+	l.mu.Unlock()
+	l.retries.Wait()
+	return l.client.Close()
+}
 
 // Acquire admits a request that is expected to use a number of tokens. Its
 // permit ends with Settle, or after the lifetime if this process dies first.
@@ -126,7 +154,7 @@ func (l *Limiter) Acquire(ctx context.Context, c domain.Caller, id string, token
 		tokens, c.Limits.ConcurrentRequests, id, lifetime.Milliseconds()).Slice()
 	if err != nil {
 		if mayHaveRun(err) {
-			go l.retry(c, id, tokens, 1) // The request is refused, so return all.
+			l.settleLater(c, id, refund{tokens: tokens, requests: 1}) // The request is refused, so return all.
 		}
 		return err
 	}
@@ -151,28 +179,40 @@ func (l *Limiter) Acquire(ctx context.Context, c domain.Caller, id string, token
 // Settle ends the permit and returns unused tokens, or takes more if unused is
 // negative. After an error, it tries again in the background.
 func (l *Limiter) Settle(ctx context.Context, c domain.Caller, id string, unused int) error {
-	_, err := l.settle(ctx, c, id, unused, 0, "")
+	_, err := l.giveBack(ctx, settle, c, id, refund{tokens: unused})
 	if err != nil {
-		go l.retry(c, id, unused, 0)
+		l.settleLater(c, id, refund{tokens: unused})
 	}
 	return err
 }
 
-// settle reports whether it changed anything.
-func (l *Limiter) settle(ctx context.Context, c domain.Caller, id string, tokens, requests int, condition string) (bool, error) {
-	return settle.Run(ctx, l.client, keys(c), c.Limits.RequestsPerMinute, c.Limits.TokensPerMinute, id, tokens, requests, condition).Bool()
+// giveBack runs one of the settling scripts and reports whether it changed
+// anything.
+func (l *Limiter) giveBack(ctx context.Context, script *redis.Script, c domain.Caller, id string, r refund) (bool, error) {
+	return script.Run(ctx, l.client, keys(c), c.Limits.RequestsPerMinute, c.Limits.TokensPerMinute, id, r.tokens, r.requests).Bool()
+}
+
+// settleLater retries in the background until Close.
+func (l *Limiter) settleLater(c domain.Caller, id string, r refund) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closing.Err() == nil {
+		l.retries.Go(func() { l.retry(c, id, r) })
+	}
 }
 
 // retry settles a request whose permit Redis may still hold, or may yet grant
 // when it gets to a command that this process gave up on. It therefore goes on
 // when there is no permit. If every try fails, the permit expires.
-func (l *Limiter) retry(c domain.Caller, id string, tokens, requests int) {
-	for _, pause := range retryPauses {
-		time.Sleep(pause)
-		ctx, cancel := context.WithTimeout(context.Background(), limitTimeout)
-		done, err := l.settle(ctx, c, id, tokens, requests, "held")
+func (l *Limiter) retry(c domain.Caller, id string, r refund) {
+	for _, pause := range l.pauses {
+		if wait.For(l.closing, pause) != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(l.closing, limitTimeout)
+		done, _ := l.giveBack(ctx, settleHeld, c, id, r)
 		cancel()
-		if done || errors.Is(err, redis.ErrClosed) {
+		if done {
 			return
 		}
 	}

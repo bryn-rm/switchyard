@@ -63,7 +63,7 @@ func (s server) routes() http.Handler {
 type methods map[string]func(*exchange, *http.Request)
 
 var unknown = methods{"": func(x *exchange, _ *http.Request) {
-	x.error(404, "invalid_request_error", "not_found", "Unknown API endpoint.")
+	x.error(http.StatusNotFound, invalidRequest, "not_found", "Unknown API endpoint.")
 }}
 
 // codeAborted is only logged. It marks a handler that panicked.
@@ -113,7 +113,7 @@ func (s server) handle(authorize func(*exchange, *http.Request) error, m methods
 		}
 		if next == nil {
 			x.Header().Set("Allow", allow)
-			x.error(405, "invalid_request_error", "method_not_allowed", "Use "+allow+" for this endpoint.")
+			x.error(http.StatusMethodNotAllowed, invalidRequest, "method_not_allowed", "Use "+allow+" for this endpoint.")
 			return
 		}
 		next(x, r)

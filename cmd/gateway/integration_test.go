@@ -197,7 +197,19 @@ func (r *replica) expect(key, model string, status int, code string) {
 	}
 }
 
-// TestIntegrationReplicas runs two gateways as an operator would.
+// deployment is two gateways that share a database and Redis, with two
+// projects of one team. The first project has a low request limit.
+type deployment struct {
+	a, b                      *replica
+	redisProxy, databaseProxy *proxy
+	conn                      *pgx.Conn // Not through the proxy.
+	team                      string
+	first, firstKey           string
+	second, secondKey         string
+}
+
+// TestIntegrationReplicas runs two gateways as an operator would. The steps
+// build on each other.
 func TestIntegrationReplicas(t *testing.T) {
 	database := postgrestest.URL(t)
 	redis := os.Getenv("SWITCHYARD_TEST_REDIS_URL")
@@ -215,133 +227,148 @@ func TestIntegrationReplicas(t *testing.T) {
 
 	org := a.admin("POST", "organizations", map[string]any{"name": "Acme"})["id"]
 	team := a.admin("POST", "teams", map[string]any{"organization_id": org, "name": "Search"})["id"].(string)
-	first, firstKey := a.project(team, "first", 5, 1e6, 100)
-	second, secondKey := a.project(team, "second", 1000, 1e6, 100)
+	d := &deployment{a: a, b: b, redisProxy: redisProxy, databaseProxy: databaseProxy, team: team}
+	d.first, d.firstKey = a.project(team, "first", 5, 1e6, 100)
+	d.second, d.secondKey = a.project(team, "second", 1000, 1e6, 100)
 
 	conn, err := pgx.Connect(t.Context(), database)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
-	// Records are written after the answer, so an outage could lose the last.
-	recorded := func(t *testing.T, want int) {
-		t.Helper()
-		got := 0
-		for deadline := time.Now().Add(5 * time.Second); got < want; time.Sleep(5 * time.Millisecond) {
-			if err := conn.QueryRow(t.Context(), "SELECT count(*) FROM requests WHERE project_id = $1", second).Scan(&got); err != nil || time.Now().After(deadline) {
-				t.Fatalf("%d of %d requests recorded, %v", got, want, err)
+	d.conn = conn
+
+	t.Run("limits are shared, but not between projects", d.testSharedLimits)
+	t.Run("a revoked key stops at once on every replica", d.testRevokedKey)
+	t.Run("nothing is admitted without Redis or PostgreSQL", d.testOutages)
+	t.Run("the permit of a killed replica returns", d.testKilledReplica)
+	t.Run("requests are recorded before exit", d.testRecords)
+}
+
+// waitForRecords returns once the second project has enough of them. They are
+// written after the answer, so an outage could lose the last.
+func (d *deployment) waitForRecords(t *testing.T, want int) {
+	t.Helper()
+	got := 0
+	for deadline := time.Now().Add(5 * time.Second); got < want; time.Sleep(5 * time.Millisecond) {
+		if err := d.conn.QueryRow(t.Context(), "SELECT count(*) FROM requests WHERE project_id = $1", d.second).Scan(&got); err != nil || time.Now().After(deadline) {
+			t.Fatalf("%d of %d requests recorded, %v", got, want, err)
+		}
+	}
+}
+
+func (d *deployment) testSharedLimits(t *testing.T) {
+	a, b := d.a, d.b
+	for i := range 5 {
+		[]*replica{a, b}[i%2].expect(d.firstKey, "mock/chat", 200, "")
+	}
+	for _, r := range []*replica{a, b} {
+		status, header, code := r.chat(d.firstKey, "mock/chat", r == a)
+		if status != 429 || code != "project_limit_exceeded" || header.Get("Retry-After") == "" {
+			t.Errorf("over the limit: %d %s %v", status, code, header)
+		}
+		r.expect(d.secondKey, "mock/chat", 200, "")
+	}
+	b.admin("PATCH", "projects/"+d.first, map[string]any{"requests_per_minute": 60_000, "tokens_per_minute": 1_000_000, "concurrent_requests": 100})
+	time.Sleep(20 * time.Millisecond) // Earns 20 requests at the new rate.
+	a.expect(d.firstKey, "mock/chat", 200, "")
+}
+
+func (d *deployment) testRevokedKey(t *testing.T) {
+	a, b := d.a, d.b
+	extra := a.admin("POST", "keys", map[string]any{"project_id": d.first, "name": "extra"})
+	key := extra["key"].(string)
+	b.expect(key, "mock/chat", 200, "")
+	a.admin("DELETE", "keys/"+extra["id"].(string), nil)
+	for _, r := range []*replica{a, b} {
+		r.expect(key, "mock/chat", 401, "invalid_api_key")
+		r.expect(testAdminKey, "mock/chat", 401, "invalid_api_key")
+		if status, _, _ := r.call(d.firstKey, "GET", "/admin/v1/keys", nil); status != 401 {
+			t.Errorf("a project key lists keys: %d", status)
+		}
+	}
+	b.expect(d.firstKey, "mock/chat", 200, "")
+}
+
+func (d *deployment) testOutages(t *testing.T) {
+	a, b := d.a, d.b
+	answered := 2 // By the second project so far.
+	for name, p := range map[string]*proxy{"redis": d.redisProxy, "postgres": d.databaseProxy} {
+		d.waitForRecords(t, answered)
+		answered++
+		p.set(true)
+		for _, stream := range []bool{false, true} {
+			if status, _, code := a.chat(d.secondKey, "mock/chat", stream); status != 503 || code != "gateway_unavailable" {
+				t.Errorf("%s down: %d %s", name, status, code)
+			}
+		}
+		for _, probe := range []string{"/healthz", "/readyz"} {
+			if status, _, _ := a.call("", "GET", probe, nil); status != 200 {
+				t.Errorf("%s down: %s is %d", name, probe, status)
+			}
+		}
+		p.set(false)
+		// Each pooled connection that was cut can fail once more.
+		deadline := time.Now().Add(5 * time.Second)
+		for r, key := range map[*replica]string{a: d.secondKey, b: d.firstKey} {
+			for status := 0; status != 200; status, _, _ = r.chat(key, "mock/chat", false) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s is back, but requests still get %d", name, status)
+				}
 			}
 		}
 	}
+}
 
-	t.Run("limits are shared, but not between projects", func(t *testing.T) {
-		for i := range 5 {
-			[]*replica{a, b}[i%2].expect(firstKey, "mock/chat", 200, "")
+func (d *deployment) testKilledReplica(t *testing.T) {
+	a, b := d.a, d.b
+	_, key := a.project(d.team, "third", 1000, 1e6, 1)
+	done := make(chan struct{})
+	go func() { b.chat(key, "mock/error", false); close(done) }() // Retried for over a second.
+	b.wait("attempt failed")
+	a.expect(key, "mock/chat", 429, "project_limit_exceeded")
+	b.cmd.Process.Kill()
+	<-done
+	a.expect(key, "mock/chat", 429, "project_limit_exceeded")
+	start := time.Now()
+	for {
+		status, _, _ := a.chat(key, "mock/chat", false)
+		if status == 200 {
+			break
 		}
-		for _, r := range []*replica{a, b} {
-			status, header, code := r.chat(firstKey, "mock/chat", r == a)
-			if status != 429 || code != "project_limit_exceeded" || header.Get("Retry-After") == "" {
-				t.Errorf("over the limit: %d %s %v", status, code, header)
-			}
-			r.expect(secondKey, "mock/chat", 200, "")
+		if time.Since(start) > 6*time.Second {
+			t.Fatalf("still %d", status)
 		}
-		b.admin("PATCH", "projects/"+first, map[string]any{"requests_per_minute": 60_000, "tokens_per_minute": 1_000_000, "concurrent_requests": 100})
-		time.Sleep(20 * time.Millisecond) // Earns 20 requests at the new rate.
-		a.expect(firstKey, "mock/chat", 200, "")
-	})
+		time.Sleep(50 * time.Millisecond)
+	}
+}
 
-	t.Run("a revoked key stops at once on every replica", func(t *testing.T) {
-		extra := a.admin("POST", "keys", map[string]any{"project_id": first, "name": "extra"})
-		key := extra["key"].(string)
-		b.expect(key, "mock/chat", 200, "")
-		a.admin("DELETE", "keys/"+extra["id"].(string), nil)
-		for _, r := range []*replica{a, b} {
-			r.expect(key, "mock/chat", 401, "invalid_api_key")
-			r.expect(testAdminKey, "mock/chat", 401, "invalid_api_key")
-			if status, _, _ := r.call(firstKey, "GET", "/admin/v1/keys", nil); status != 401 {
-				t.Errorf("a project key lists keys: %d", status)
-			}
+func (d *deployment) testRecords(t *testing.T) {
+	a := d.a
+	a.chat(d.secondKey, "mock/chat", true)
+	a.cmd.Process.Signal(os.Interrupt)
+	var output []string
+	for line := range a.logs {
+		if m := line["msg"].(string); strings.HasPrefix(m, "unstructured") {
+			output = append(output, m)
 		}
-		b.expect(firstKey, "mock/chat", 200, "")
-	})
-
-	t.Run("nothing is admitted without Redis or PostgreSQL", func(t *testing.T) {
-		answered := 2 // By the second project so far.
-		for name, p := range map[string]*proxy{"redis": redisProxy, "postgres": databaseProxy} {
-			recorded(t, answered)
-			answered++
-			p.set(true)
-			for _, stream := range []bool{false, true} {
-				if status, _, code := a.chat(secondKey, "mock/chat", stream); status != 503 || code != "gateway_unavailable" {
-					t.Errorf("%s down: %d %s", name, status, code)
-				}
-			}
-			for _, probe := range []string{"/healthz", "/readyz"} {
-				if status, _, _ := a.call("", "GET", probe, nil); status != 200 {
-					t.Errorf("%s down: %s is %d", name, probe, status)
-				}
-			}
-			p.set(false)
-			// Each pooled connection that was cut can fail once more.
-			deadline := time.Now().Add(5 * time.Second)
-			for r, key := range map[*replica]string{a: secondKey, b: firstKey} {
-				for status := 0; status != 200; status, _, _ = r.chat(key, "mock/chat", false) {
-					if time.Now().After(deadline) {
-						t.Fatalf("%s is back, but requests still get %d", name, status)
-					}
-				}
-			}
-		}
-	})
-
-	t.Run("the permit of a killed replica returns", func(t *testing.T) {
-		_, key := a.project(team, "third", 1000, 1e6, 1)
-		done := make(chan struct{})
-		go func() { b.chat(key, "mock/error", false); close(done) }() // Retried for over a second.
-		b.wait("attempt failed")
-		a.expect(key, "mock/chat", 429, "project_limit_exceeded")
-		b.cmd.Process.Kill()
-		<-done
-		a.expect(key, "mock/chat", 429, "project_limit_exceeded")
-		start := time.Now()
-		for {
-			status, _, _ := a.chat(key, "mock/chat", false)
-			if status == 200 {
-				break
-			}
-			if time.Since(start) > 6*time.Second {
-				t.Fatalf("still %d", status)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-	})
-
-	t.Run("requests are recorded before exit", func(t *testing.T) {
-		a.chat(secondKey, "mock/chat", true)
-		a.cmd.Process.Signal(os.Interrupt)
-		var output []string
-		for line := range a.logs {
-			if m := line["msg"].(string); strings.HasPrefix(m, "unstructured") {
-				output = append(output, m)
-			}
-		}
-		if len(output) > 0 {
-			t.Errorf("not logged as JSON: %q", output)
-		}
-		if err := a.cmd.Wait(); err != nil {
-			t.Error(err)
-		}
-		var requests, streams, foreign int
-		var tokens int
-		err := conn.QueryRow(t.Context(), `SELECT count(DISTINCT r.id), count(DISTINCT r.id) FILTER (WHERE r.stream), count(*) FILTER (WHERE k.project_id <> r.project_id), max(u.input_tokens)
-			FROM requests r JOIN api_keys k ON k.id = r.api_key_id JOIN attempts a ON a.request_id = r.id JOIN usage_events u ON u.attempt_id = a.id
-			WHERE r.project_id = $1 AND r.outcome = 'completed'`, second).Scan(&requests, &streams, &foreign, &tokens)
-		// Two while the first project was over its limit, one after each outage
-		// and the stream. The database was down for the record of none of them.
-		if err != nil || requests != 5 || streams != 1 || foreign != 0 || tokens != 2 {
-			t.Errorf("%d requests, %d streams, %d under another project's key, %d tokens, %v", requests, streams, foreign, tokens, err)
-		}
-	})
+	}
+	if len(output) > 0 {
+		t.Errorf("not logged as JSON: %q", output)
+	}
+	if err := a.cmd.Wait(); err != nil {
+		t.Error(err)
+	}
+	var requests, streams, foreign int
+	var tokens int
+	err := d.conn.QueryRow(t.Context(), `SELECT count(DISTINCT r.id), count(DISTINCT r.id) FILTER (WHERE r.stream), count(*) FILTER (WHERE k.project_id <> r.project_id), max(u.input_tokens)
+		FROM requests r JOIN api_keys k ON k.id = r.api_key_id JOIN attempts a ON a.request_id = r.id JOIN usage_events u ON u.attempt_id = a.id
+		WHERE r.project_id = $1 AND r.outcome = 'completed'`, d.second).Scan(&requests, &streams, &foreign, &tokens)
+	// Two while the first project was over its limit, one after each outage
+	// and the stream. The database was down for the record of none of them.
+	if err != nil || requests != 5 || streams != 1 || foreign != 0 || tokens != 2 {
+		t.Errorf("%d requests, %d streams, %d under another project's key, %d tokens, %v", requests, streams, foreign, tokens, err)
+	}
 }
 
 // TestIntegrationForcedShutdown ends a gateway whose requests outlast the drain.

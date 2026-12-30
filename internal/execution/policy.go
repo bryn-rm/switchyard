@@ -10,6 +10,7 @@ import (
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 	"github.com/bryn-rm/switchyard/internal/providers"
+	"github.com/bryn-rm/switchyard/internal/wait"
 )
 
 const (
@@ -19,9 +20,25 @@ const (
 	maxDelay = 5 * time.Second
 )
 
+// tryFunc makes one attempt and returns its error, if any.
+type tryFunc func(*attempt, domain.Request, providers.Provider) error
+
+// recovery is the state of one request over all of its attempts.
+type recovery struct {
+	*Executor
+	ctx        context.Context
+	req        domain.Request
+	try        tryFunc
+	candidates int // Models behind the requested name.
+	attempts   int
+	after      string // Why the previous attempt or candidate did not serve.
+
+	failed, paused, rejected error // The most telling one is returned.
+}
+
 // run calls try for one candidate after another. Each remaining candidate
 // keeps one attempt in reserve, and only spare ones retry the same model.
-func (e *Executor) run(ctx context.Context, req domain.Request, try func(*attempt, domain.Request, providers.Provider) error) error {
+func (e *Executor) run(ctx context.Context, req domain.Request, try tryFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -32,94 +49,142 @@ func (e *Executor) run(ctx context.Context, req domain.Request, try func(*attemp
 	if err != nil {
 		return err
 	}
-	var failed, paused, rejected error // The most telling one is returned.
-	after := ""                        // Why the previous attempt or candidate did not serve.
-	eligible := candidates[:0:0]
+	r := &recovery{Executor: e, ctx: ctx, req: req, try: try, candidates: len(candidates)}
+	eligible := r.eligible(candidates)
+	for i, c := range eligible {
+		if done, err := r.serve(c, eligible[i+1:]); done {
+			return err
+		}
+	}
+	return first(first(r.failed, r.paused), r.rejected)
+}
+
+// eligible drops candidates that lack a requested feature.
+func (r *recovery) eligible(candidates []providers.Candidate) []providers.Candidate {
+	var eligible []providers.Candidate
 	for _, c := range candidates {
-		if err := c.Model.Capabilities.Check(req); err != nil {
-			rejected = first(rejected, err)
-			after = "ineligible"
-			e.skip(ctx, req, c.Model, after, len(candidates))
+		if err := c.Model.Capabilities.Check(r.req); err != nil {
+			r.rejected = first(r.rejected, err)
+			r.skip(c.Model, "ineligible")
 			continue
 		}
 		eligible = append(eligible, c)
 	}
 	if len(eligible) > 0 && eligible[0].Model.ID == candidates[0].Model.ID {
-		after = "" // The first choice is still in the running.
+		r.after = "" // The first choice is still in the running.
 	}
+	return eligible
+}
 
-	attempts := 0
-	for i, c := range eligible {
-		for retry := 0; attempts < max(1, e.options.MaxAttempts); retry++ {
-			p, err := e.health.admit(c.Model)
-			if err != nil {
-				paused = first(paused, err)
-				after = "paused"
-				e.skip(ctx, req, c.Model, after, len(candidates))
-				break
-			}
-			attempts++
-			left := e.options.MaxAttempts - attempts
-			others := e.available(eligible[i+1:])
-			limit := time.Duration(0)
-			if left > 0 && others > 0 {
-				limit = e.options.AttemptTimeout
-				if deadline, ok := ctx.Deadline(); ok {
-					// Leave an equal share of the time for each further model.
-					limit = min(limit, time.Until(deadline)/time.Duration(min(left, others)+1))
-				}
-			}
-			trigger := "initial"
-			if retry > 0 {
-				trigger = "retry"
-			} else if after != "" {
-				trigger = "fallback"
-			}
-			attrs := []slog.Attr{slog.String("trigger", trigger)}
-			if after != "" {
-				attrs = append(attrs, slog.String("after", after))
-			}
-
-			r := req
-			r.Model = c.Model
-			r.AttemptID = rand.Text()
-			r.Messages = ownProviderData(req.Messages, c.Model.Provider)
-			err = try(e.start(ctx, r, attempts, p, limit, attrs...), r, c.Provider)
-			if err == nil {
-				return nil
-			}
-			var pe *domain.ProviderError
-			var re domain.RequestError
-			switch {
-			case ctx.Err() != nil:
-				return err
-			case errors.As(err, &pe) && pe.Kind != domain.Rejected:
-				failed, after = err, string(pe.Kind)
-			case errors.As(err, &re):
-				// Valid in itself, but not for this model.
-				rejected, after = first(rejected, err), "request"
-			default:
-				return err
-			}
-			if pe == nil || !pe.Retryable || left <= others || !e.health.available(c.Model) {
-				break // The last condition is for a failure that began a pause.
-			}
-			delay := backoff(retry)
-			if pe.RetryAfter > delay {
-				if others > 0 {
-					break // Another model can answer sooner.
-				}
-				delay += pe.RetryAfter
-			}
-			if deadline, ok := ctx.Deadline(); delay > maxDelay || ok && time.Until(deadline) <= delay {
-				break
-			}
-			if err := wait(ctx, delay); err != nil {
-				return err
-			}
+// serve makes attempts with one candidate. It reports whether the request is
+// done, or else should move on to the rest.
+func (r *recovery) serve(c providers.Candidate, rest []providers.Candidate) (done bool, err error) {
+	for retry := 0; r.attempts < max(1, r.options.MaxAttempts); retry++ {
+		p, err := r.health.admit(c.Model)
+		if err != nil {
+			r.paused = first(r.paused, err)
+			r.skip(c.Model, "paused")
+			return false, nil
+		}
+		r.attempts++
+		others := r.available(rest)
+		err = r.attempt(c, p, retry, others)
+		if err == nil || !r.recoverable(err) {
+			return true, err
+		}
+		delay, ok := r.retryDelay(c.Model, err, retry, others)
+		if !ok {
+			return false, nil
+		}
+		if err := wait.For(r.ctx, delay); err != nil {
+			return true, err
 		}
 	}
-	return first(first(failed, paused), rejected)
+	return false, nil
+}
+
+// left is how many further attempts are allowed.
+func (r *recovery) left() int { return r.options.MaxAttempts - r.attempts }
+
+func (r *recovery) attempt(c providers.Candidate, p permit, retry, others int) error {
+	trigger := "initial"
+	if retry > 0 {
+		trigger = "retry"
+	} else if r.after != "" {
+		trigger = "fallback"
+	}
+	attrs := []slog.Attr{slog.String("trigger", trigger)}
+	if r.after != "" {
+		attrs = append(attrs, slog.String("after", r.after))
+	}
+	req := r.req
+	req.Model = c.Model
+	req.AttemptID = rand.Text()
+	req.Messages = ownProviderData(req.Messages, c.Model.Provider)
+	return r.try(r.start(r.ctx, req, r.attempts, p, r.timeLimit(others), attrs...), req, c.Provider)
+}
+
+// timeLimit bounds an attempt while another model could take over. Zero leaves
+// only the request's deadline.
+func (r *recovery) timeLimit(others int) time.Duration {
+	if r.left() <= 0 || others == 0 {
+		return 0
+	}
+	limit := r.options.AttemptTimeout
+	if deadline, ok := r.ctx.Deadline(); ok {
+		// Leave an equal share of the time for each further model.
+		limit = min(limit, time.Until(deadline)/time.Duration(min(r.left(), others)+1))
+	}
+	return limit
+}
+
+// recoverable notes why an attempt failed, and reports whether another attempt
+// or model could still serve the request.
+func (r *recovery) recoverable(err error) bool {
+	var pe *domain.ProviderError
+	var re domain.RequestError
+	switch {
+	case r.ctx.Err() != nil:
+		return false
+	case errors.As(err, &pe) && pe.Kind != domain.Rejected:
+		r.failed, r.after = err, string(pe.Kind)
+	case errors.As(err, &re):
+		// Valid in itself, but not for this model.
+		r.rejected, r.after = first(r.rejected, err), domain.OutcomeRequest
+	default:
+		return false
+	}
+	return true
+}
+
+// retryDelay returns the wait before the same model gets another attempt, or
+// false if it should not.
+func (r *recovery) retryDelay(m domain.Model, err error, retry, others int) (time.Duration, bool) {
+	var pe *domain.ProviderError
+	if !errors.As(err, &pe) || !pe.Retryable || r.left() <= others || !r.health.available(m) {
+		return 0, false // The last condition is for a failure that began a pause.
+	}
+	delay := backoff(retry)
+	if pe.RetryAfter > delay {
+		if others > 0 {
+			return 0, false // Another model can answer sooner.
+		}
+		delay += pe.RetryAfter
+	}
+	if deadline, ok := r.ctx.Deadline(); delay > maxDelay || ok && time.Until(deadline) <= delay {
+		return 0, false
+	}
+	return delay, true
+}
+
+// skip passes over a candidate without an attempt.
+func (r *recovery) skip(m domain.Model, reason string) {
+	r.after = reason
+	if r.candidates == 1 && reason == "ineligible" {
+		return // An ordinary client error, which the request log shows.
+	}
+	r.logger.LogAttrs(r.ctx, slog.LevelInfo, "model skipped",
+		slog.String("request_id", r.req.RequestID), slog.String("model", m.ID), slog.String("reason", reason))
 }
 
 func (e *Executor) available(candidates []providers.Candidate) int {
@@ -130,15 +195,6 @@ func (e *Executor) available(candidates []providers.Candidate) int {
 		}
 	}
 	return n
-}
-
-// skip records a candidate that got no attempt.
-func (e *Executor) skip(ctx context.Context, req domain.Request, m domain.Model, reason string, candidates int) {
-	if candidates == 1 && reason == "ineligible" {
-		return // An ordinary client error, which the request log shows.
-	}
-	e.logger.LogAttrs(ctx, slog.LevelInfo, "model skipped",
-		slog.String("request_id", req.RequestID), slog.String("model", m.ID), slog.String("reason", reason))
 }
 
 func first(a, b error) error {
@@ -153,15 +209,4 @@ func first(a, b error) error {
 func backoff(retry int) time.Duration {
 	d := min(firstDelay<<min(retry, 10), maxDelay)
 	return d/2 + mathrand.N(d/2)
-}
-
-func wait(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return ctx.Err()
-	}
 }

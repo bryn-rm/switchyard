@@ -1,3 +1,5 @@
+// Package providers defines the contract between the gateway and its model
+// providers. Each adapter is a package below it.
 package providers
 
 import (

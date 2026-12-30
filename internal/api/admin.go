@@ -4,12 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 )
@@ -34,17 +30,15 @@ type Projects interface {
 
 const (
 	maxAdminBody = 16 << 10
-	maxName      = 100
-	maxLimit     = 1_000_000_000
 	adminTimeout = 5 * time.Second
 )
 
 func (s server) registerAdmin(mux *http.ServeMux) {
 	for path, m := range map[string]methods{
-		"/admin/v1/organizations": {"GET": list(s.Projects.Organizations, wireOrganization), "POST": s.createOrganization},
-		"/admin/v1/teams":         {"GET": list(s.Projects.Teams, wireTeam), "POST": s.createTeam},
-		"/admin/v1/projects":      {"GET": list(s.Projects.Projects, wireProject), "POST": s.createProject},
-		"/admin/v1/projects/{id}": {"PATCH": s.setLimits},
+		"/admin/v1/organizations": {"GET": list(s.Projects.Organizations, wireOrganization), "POST": change(http.StatusCreated, s.createOrganization, wireOrganization)},
+		"/admin/v1/teams":         {"GET": list(s.Projects.Teams, wireTeam), "POST": change(http.StatusCreated, s.createTeam, wireTeam)},
+		"/admin/v1/projects":      {"GET": list(s.Projects.Projects, wireProject), "POST": change(http.StatusCreated, s.createProject, wireProject)},
+		"/admin/v1/projects/{id}": {"PATCH": change(http.StatusOK, s.setLimits, wireProject)},
 		"/admin/v1/keys":          {"GET": list(s.Projects.Keys, wireKey), "POST": s.createKey},
 		"/admin/v1/keys/{id}":     {"DELETE": s.revokeKey},
 		"/admin/v1/":              unknown,
@@ -55,161 +49,127 @@ func (s server) registerAdmin(mux *http.ServeMux) {
 
 func (s server) authorizeAdmin(_ *exchange, r *http.Request) error { return matchKey(r, s.AdminKey) }
 
-type wireLimits struct {
+type organizationBody struct {
+	Name string `json:"name"`
+}
+
+type teamBody struct {
+	OrganizationID string `json:"organization_id"`
+	Name           string `json:"name"`
+}
+
+type projectBody struct {
+	TeamID string `json:"team_id"`
+	Name   string `json:"name"`
+	limitsBody
+}
+
+type limitsBody struct {
 	RequestsPerMinute  int `json:"requests_per_minute"`
 	TokensPerMinute    int `json:"tokens_per_minute"`
 	ConcurrentRequests int `json:"concurrent_requests"`
 }
 
-// check requires every limit, so that none is left open by accident.
-func (l wireLimits) check() (domain.Limits, error) {
-	for _, n := range []int{l.RequestsPerMinute, l.TokensPerMinute, l.ConcurrentRequests} {
-		if n < 1 || n > maxLimit {
-			return domain.Limits{}, domain.ErrLimits
-		}
-	}
-	return domain.Limits(l), nil
+type keyBody struct {
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
 }
 
-func checkName(name string) error {
-	if name == "" || utf8.RuneCountInString(name) > maxName || strings.TrimSpace(name) != name || strings.ContainsFunc(name, unicode.IsControl) {
-		return domain.ErrName
+func (s server) createOrganization(ctx context.Context, _ string, b organizationBody) (domain.Organization, error) {
+	if err := domain.ValidateName(b.Name); err != nil {
+		return domain.Organization{}, err
 	}
-	return nil
+	return s.Projects.CreateOrganization(ctx, b.Name)
 }
 
-func (s server) createOrganization(x *exchange, r *http.Request) {
-	var body struct {
-		Name string `json:"name"`
+func (s server) createTeam(ctx context.Context, _ string, b teamBody) (domain.Team, error) {
+	if err := domain.ValidateName(b.Name); err != nil {
+		return domain.Team{}, err
 	}
-	if !read(x, r, &body) {
-		return
-	}
-	if err := checkName(body.Name); err != nil {
-		x.fail(err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	o, err := s.Projects.CreateOrganization(ctx, body.Name)
-	x.created(o.ID, wireOrganization(o), err)
+	return s.Projects.CreateTeam(ctx, b.OrganizationID, b.Name)
 }
 
-func (s server) createTeam(x *exchange, r *http.Request) {
-	var body struct {
-		OrganizationID string `json:"organization_id"`
-		Name           string `json:"name"`
+func (s server) createProject(ctx context.Context, _ string, b projectBody) (domain.Project, error) {
+	limits := domain.Limits(b.limitsBody)
+	if err := errors.Join(domain.ValidateName(b.Name), limits.Validate()); err != nil {
+		return domain.Project{}, err
 	}
-	if !read(x, r, &body) {
-		return
-	}
-	if err := checkName(body.Name); err != nil {
-		x.fail(err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	t, err := s.Projects.CreateTeam(ctx, body.OrganizationID, body.Name)
-	x.created(t.ID, wireTeam(t), err)
+	return s.Projects.CreateProject(ctx, b.TeamID, b.Name, limits)
 }
 
-func (s server) createProject(x *exchange, r *http.Request) {
-	var body struct {
-		TeamID string `json:"team_id"`
-		Name   string `json:"name"`
-		wireLimits
+func (s server) setLimits(ctx context.Context, project string, b limitsBody) (domain.Project, error) {
+	limits := domain.Limits(b)
+	if err := limits.Validate(); err != nil {
+		return domain.Project{}, err
 	}
-	if !read(x, r, &body) {
-		return
-	}
-	limits, err := body.check()
-	if err = errors.Join(checkName(body.Name), err); err != nil {
-		x.fail(err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	p, err := s.Projects.CreateProject(ctx, body.TeamID, body.Name, limits)
-	x.created(p.ID, wireProject(p), err)
+	return s.Projects.SetLimits(ctx, project, limits)
 }
 
-func (s server) setLimits(x *exchange, r *http.Request) {
-	var body wireLimits
-	if !read(x, r, &body) {
-		return
-	}
-	limits, err := body.check()
-	if err != nil {
-		x.fail(err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	p, err := s.Projects.SetLimits(ctx, r.PathValue("id"), limits)
-	x.changed(p.ID, wireProject(p), err)
-}
-
+// createKey answers with the secret as well, which must not be cached.
 func (s server) createKey(x *exchange, r *http.Request) {
-	var body struct {
-		ProjectID string `json:"project_id"`
-		Name      string `json:"name"`
-	}
-	if !read(x, r, &body) {
-		return
-	}
-	if err := checkName(body.Name); err != nil {
-		x.fail(err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	k, secret, err := s.Projects.CreateKey(ctx, body.ProjectID, body.Name)
-	wire := wireKey(k)
-	wire["key"] = secret
 	x.Header().Set("Cache-Control", "no-store")
-	x.created(k.ID, wire, err)
+	var secret string
+	create := func(ctx context.Context, _ string, b keyBody) (key domain.Key, err error) {
+		if err := domain.ValidateName(b.Name); err != nil {
+			return domain.Key{}, err
+		}
+		key, secret, err = s.Projects.CreateKey(ctx, b.ProjectID, b.Name)
+		return key, err
+	}
+	change(http.StatusCreated, create, func(k domain.Key) map[string]any {
+		body := wireKey(k)
+		body["key"] = secret
+		return body
+	})(x, r)
 }
 
 func (s server) revokeKey(x *exchange, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-	defer cancel()
-	k, err := s.Projects.RevokeKey(ctx, r.PathValue("id"))
-	x.changed(k.ID, wireKey(k), err)
+	respond(x, r, http.StatusOK, wireKey, func(ctx context.Context) (domain.Key, error) {
+		return s.Projects.RevokeKey(ctx, r.PathValue("id"))
+	})
 }
 
-func (x *exchange) created(id string, body map[string]any, err error) { x.result(201, id, body, err) }
-func (x *exchange) changed(id string, body map[string]any, err error) { x.result(200, id, body, err) }
-
-func (x *exchange) result(status int, id string, body map[string]any, err error) {
-	if err != nil {
-		x.fail(err)
-		return
+// change handles a request whose body creates or changes a resource. The
+// operation also gets the ID from the path, if there is one.
+func change[B, T any](status int, operation func(ctx context.Context, id string, body B) (T, error), wire func(T) map[string]any) func(*exchange, *http.Request) {
+	return func(x *exchange, r *http.Request) {
+		var body B
+		if !read(x, r, &body) {
+			return
+		}
+		respond(x, r, status, wire, func(ctx context.Context) (T, error) { return operation(ctx, r.PathValue("id"), body) })
 	}
-	x.resource = id
-	writeJSON(x, status, body)
 }
 
 func list[T any](get func(context.Context) ([]T, error), wire func(T) map[string]any) func(*exchange, *http.Request) {
 	return func(x *exchange, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
-		defer cancel()
-		items, err := get(ctx)
-		if err != nil {
-			x.fail(err)
-			return
-		}
-		data := make([]map[string]any, len(items))
-		for i, item := range items {
-			data[i] = wire(item)
-		}
-		writeJSON(x, http.StatusOK, map[string]any{"data": data})
+		respond(x, r, http.StatusOK, func(items []T) map[string]any {
+			data := make([]map[string]any, len(items))
+			for i, item := range items {
+				data[i] = wire(item)
+			}
+			return map[string]any{"data": data}
+		}, get)
 	}
+}
+
+// respond runs an operation within its time limit and answers with the result.
+func respond[T any](x *exchange, r *http.Request, status int, wire func(T) map[string]any, operation func(context.Context) (T, error)) {
+	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
+	defer cancel()
+	result, err := operation(ctx)
+	if err != nil {
+		x.fail(err)
+		return
+	}
+	body := wire(result)
+	x.resource, _ = body["id"].(string) // A list has none.
+	writeJSON(x, status, body)
 }
 
 // read decodes a management request, or answers it and returns false.
 func read(x *exchange, r *http.Request, target any) bool {
-	if media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); media != "application/json" {
-		x.error(415, "invalid_request_error", "unsupported_media_type", "Expected application/json.")
+	if !x.acceptJSON(r) {
 		return false
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(x, r.Body, maxAdminBody))

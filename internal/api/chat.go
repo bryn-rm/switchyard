@@ -180,11 +180,18 @@ func parseContent(raw json.RawMessage) ([]domain.ContentBlock, error) {
 	return content, nil
 }
 
+// acceptJSON refuses other content types. Requiring the header also stops web
+// pages from calling a local gateway without a CORS preflight.
+func (x *exchange) acceptJSON(r *http.Request) bool {
+	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if media != "application/json" {
+		x.error(http.StatusUnsupportedMediaType, invalidRequest, "unsupported_media_type", "Expected application/json.")
+	}
+	return media == "application/json"
+}
+
 func (s server) chat(x *exchange, r *http.Request) {
-	// Requiring the header also stops web pages from calling a local gateway
-	// without a CORS preflight.
-	if media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); media != "application/json" {
-		x.error(415, "invalid_request_error", "unsupported_media_type", "Expected application/json.")
+	if !x.acceptJSON(r) {
 		return
 	}
 
@@ -199,9 +206,9 @@ func (s server) chat(x *exchange, r *http.Request) {
 		var large *http.MaxBytesError
 		switch {
 		case errors.As(err, &large):
-			x.error(413, "invalid_request_error", "request_too_large", "Request exceeds 1 MiB.")
+			x.error(http.StatusRequestEntityTooLarge, invalidRequest, "request_too_large", "Request exceeds 1 MiB.")
 		case errors.Is(err, os.ErrDeadlineExceeded):
-			x.error(408, "invalid_request_error", "request_timeout", "Timed out reading the request body.")
+			x.error(http.StatusRequestTimeout, invalidRequest, "request_timeout", "Timed out reading the request body.")
 		default:
 			x.fail(errBody)
 		}

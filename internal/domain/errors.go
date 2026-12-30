@@ -27,7 +27,7 @@ const (
 	ErrUnsupported   RequestError = "requested feature is not supported"
 	ErrTokenLimit    RequestError = "the prompt and output limit need more tokens than the project may use per minute"
 	ErrName          RequestError = "name must be 1 to 100 characters without control characters or surrounding spaces"
-	ErrLimits        RequestError = "requests_per_minute, tokens_per_minute and concurrent_requests must be from 1 to 1000000000"
+	ErrLimits        RequestError = "requests per minute, tokens per minute and concurrent requests must each be from 1 to 1000000000"
 )
 
 var (

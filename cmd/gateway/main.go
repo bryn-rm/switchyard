@@ -1,3 +1,5 @@
+// Command gateway serves the Switchyard API. "gateway migrate" prepares its
+// database instead.
 package main
 
 import (

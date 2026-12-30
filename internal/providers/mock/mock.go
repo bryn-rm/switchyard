@@ -12,6 +12,7 @@ import (
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 	"github.com/bryn-rm/switchyard/internal/providers"
+	"github.com/bryn-rm/switchyard/internal/wait"
 )
 
 type Provider struct {
@@ -80,7 +81,7 @@ func (p Provider) Stream(ctx context.Context, r domain.Request) (domain.Stream, 
 	s.events = append(s.events, domain.StreamEvent{Finish: &domain.Finish{Reason: choice.FinishReason, Usage: resp.Usage}})
 	if failure, ok := failures[r.Model.Upstream]; ok {
 		if r.Model.Upstream != interrupted {
-			if err := wait(ctx, p.Latency); err != nil {
+			if err := wait.For(ctx, p.Latency); err != nil {
 				return nil, err
 			}
 			return nil, &failure
@@ -104,7 +105,7 @@ func (s *stream) Next() (domain.StreamEvent, error) {
 		}
 		return domain.StreamEvent{}, io.EOF
 	}
-	if err := wait(s.ctx, s.latency); err != nil {
+	if err := wait.For(s.ctx, s.latency); err != nil {
 		return domain.StreamEvent{}, err
 	}
 	e := s.events[0]
@@ -114,23 +115,12 @@ func (s *stream) Next() (domain.StreamEvent, error) {
 
 func (*stream) Close() error { return nil }
 
-func wait(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return ctx.Err()
-	}
-}
-
 func (p Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
 	resp, err := p.answer(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	if err := wait(ctx, p.Latency); err != nil {
+	if err := wait.For(ctx, p.Latency); err != nil {
 		return nil, err
 	}
 	if failure, ok := failures[r.Model.Upstream]; ok {

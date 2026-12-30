@@ -100,6 +100,18 @@ type usage struct {
 	CacheWrite int `json:"cache_creation_input_tokens"`
 }
 
+func (u *usage) canonical() domain.Usage {
+	if u == nil {
+		return domain.Usage{}
+	}
+	input := u.Input + u.CacheRead + u.CacheWrite
+	return domain.Usage{
+		Input: input, Output: u.Output, Total: input + u.Output,
+		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
+		Source: domain.Reported,
+	}
+}
+
 func (p *Provider) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
 	body, err := p.encode(ctx, r)
 	if err != nil {
@@ -132,66 +144,79 @@ func (p *Provider) encode(ctx context.Context, r domain.Request) (request, error
 		return request{}, err
 	}
 	system, rest := upstream.SplitSystem(r.Messages)
-	body := request{Model: r.Model.Upstream, MaxTokens: defaultMaxTokens, System: blocks(system), Messages: []message{}}
+	messages, err := encodeMessages(rest)
+	if err != nil {
+		return request{}, err
+	}
+	body := request{Model: r.Model.Upstream, MaxTokens: defaultMaxTokens, System: blocks(system), Messages: messages, Choice: encodeChoice(r)}
 	if r.MaxTokens != nil {
 		body.MaxTokens = *r.MaxTokens
 	}
 	for _, t := range r.Tools {
 		body.Tools = append(body.Tools, tool{t.Name, t.Description, t.Schema(), t.Strict})
 	}
-	body.Choice = encodeChoice(r)
-	for i, m := range rest {
+	return body, nil
+}
+
+func encodeMessages(messages []domain.Message) ([]message, error) {
+	out := []message{}
+	var results []any // All results of one turn belong in one user message.
+	for i, m := range messages {
 		if m.Role == domain.Tool {
-			// All results of one turn belong in one user message.
-			result := toolResult{"tool_result", m.ToolCallID, blocks(upstream.Texts(m))}
-			if i > 0 && rest[i-1].Role == domain.Tool {
-				last := &body.Messages[len(body.Messages)-1]
-				last.Content = append(last.Content.([]any), result)
-			} else {
-				body.Messages = append(body.Messages, message{domain.User, []any{result}})
+			results = append(results, toolResult{"tool_result", m.ToolCallID, blocks(upstream.Texts(m))})
+			if i+1 == len(messages) || messages[i+1].Role != domain.Tool {
+				out = append(out, message{domain.User, results})
+				results = nil
 			}
 			continue
 		}
-		out := message{Role: m.Role}
-		if upstream.IsSystem(m) {
-			out.Role = domain.System
+		content, err := encodeContent(m)
+		if err != nil {
+			return nil, err
 		}
-		if m.ProviderData != nil {
-			content, err := ownBlocks(m.ProviderData.Data)
-			if err != nil {
-				return request{}, err
-			}
-			out.Content = content
-		} else if texts := upstream.Texts(m); len(texts) > 0 || len(m.ToolCalls) > 0 {
-			content := []any{}
-			for _, b := range blocks(texts) {
-				content = append(content, b)
-			}
-			for _, c := range m.ToolCalls {
-				input, err := upstream.Object(c.Arguments)
-				if err != nil {
-					return request{}, err
-				}
-				content = append(content, toolUse{"tool_use", c.ID, c.Name, input})
-			}
-			out.Content = content
-		} else {
+		if len(content) == 0 {
 			continue // The API rejects an empty assistant message.
 		}
-		body.Messages = append(body.Messages, out)
+		role := m.Role
+		if upstream.IsSystem(m) {
+			role = domain.System
+		}
+		out = append(out, message{role, content})
 	}
-	// Later instructions are accepted only between a user turn and the
-	// assistant's reply. Moving them would change what they apply to.
-	for i, m := range body.Messages {
+	return out, checkSystemOrder(out)
+}
+
+func encodeContent(m domain.Message) ([]any, error) {
+	if m.ProviderData != nil {
+		return ownBlocks(m.ProviderData.Data)
+	}
+	var content []any
+	for _, b := range blocks(upstream.Texts(m)) {
+		content = append(content, b)
+	}
+	for _, c := range m.ToolCalls {
+		input, err := upstream.Object(c.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		content = append(content, toolUse{"tool_use", c.ID, c.Name, input})
+	}
+	return content, nil
+}
+
+// checkSystemOrder accepts later instructions only between a user turn and the
+// assistant's reply, as the API does. Moving them would change what they apply to.
+func checkSystemOrder(messages []message) error {
+	for i, m := range messages {
 		if m.Role != domain.System {
 			continue
 		}
-		if i == 0 || body.Messages[i-1].Role == domain.Assistant ||
-			i+1 < len(body.Messages) && body.Messages[i+1].Role == domain.User {
-			return request{}, domain.ErrSystemOrder
+		if i == 0 || messages[i-1].Role == domain.Assistant ||
+			i+1 < len(messages) && messages[i+1].Role == domain.User {
+			return domain.ErrSystemOrder
 		}
 	}
-	return body, nil
+	return nil
 }
 
 func encodeChoice(r domain.Request) *choice {
@@ -222,12 +247,13 @@ func blocks(texts []string) []block {
 
 // ownBlocks checks assistant content that a client sent back. Thinking blocks
 // are signed, so they pass through unchanged.
-func ownBlocks(data json.RawMessage) ([]json.RawMessage, error) {
+func ownBlocks(data json.RawMessage) ([]any, error) {
 	var raw []json.RawMessage
 	if json.Unmarshal(data, &raw) != nil || len(raw) == 0 {
 		return nil, domain.ErrMessages
 	}
-	for _, r := range raw {
+	content := make([]any, len(raw))
+	for i, r := range raw {
 		var b block
 		if json.Unmarshal(r, &b) != nil {
 			return nil, domain.ErrMessages
@@ -237,55 +263,18 @@ func ownBlocks(data json.RawMessage) ([]json.RawMessage, error) {
 		default:
 			return nil, domain.ErrMessages
 		}
+		content[i] = r
 	}
-	return raw, nil
+	return content, nil
 }
 
 func decode(r domain.Request, resp response, upstreamID string) (*domain.Response, error) {
 	if resp.Role != domain.Assistant || resp.StopReason == "" {
 		return nil, upstream.Malformed(upstreamID)
 	}
-	finish := domain.Unknown
-	switch resp.StopReason {
-	case "end_turn", "stop_sequence":
-		finish = domain.Stop
-	case "max_tokens", "model_context_window_exceeded":
-		finish = domain.Length
-	case "tool_use":
-		finish = domain.ToolCalls
-	case "refusal":
-		finish = domain.Filtered
-	}
-
-	var texts []string
-	var calls []domain.ToolCall
-	thinking := false
-	for _, raw := range resp.Content {
-		var b struct {
-			block
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
-		}
-		if json.Unmarshal(raw, &b) != nil {
-			return nil, upstream.Malformed(upstreamID)
-		}
-		switch b.Type {
-		case "text":
-			texts = append(texts, b.Text)
-		case "thinking", "redacted_thinking":
-			thinking = true
-		case "tool_use":
-			if b.ID == "" || b.Name == "" {
-				return nil, upstream.Malformed(upstreamID)
-			}
-			calls = append(calls, domain.ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
-		default:
-			// Nothing else was requested, so it cannot be passed on.
-			return nil, upstream.Malformed(upstreamID)
-		}
-	}
-	if finish == domain.ToolCalls && len(calls) == 0 {
+	finish := finishReason(resp.StopReason)
+	texts, calls, thinking, ok := readBlocks(resp.Content)
+	if !ok || finish == domain.ToolCalls && len(calls) == 0 {
 		return nil, upstream.Malformed(upstreamID)
 	}
 	var state json.RawMessage
@@ -296,20 +285,56 @@ func decode(r domain.Request, resp response, upstreamID string) (*domain.Respons
 		}
 		state = data
 	}
-	var counts domain.Usage
-	if u := resp.Usage; u != nil {
-		input := u.Input + u.CacheRead + u.CacheWrite
-		counts = domain.Usage{
-			Input: input, Output: u.Output, Total: input + u.Output,
-			CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
-			Source: domain.Reported,
-		}
-	}
+	counts := resp.Usage.canonical()
 	if counts.Validate() != nil {
 		return nil, upstream.Malformed(upstreamID)
 	}
 	// An empty answer is valid here, unlike with the other providers.
 	return upstream.Completion(r, texts, calls, finish, counts, state), nil
+}
+
+func finishReason(stop string) domain.FinishReason {
+	switch stop {
+	case "end_turn", "stop_sequence":
+		return domain.Stop
+	case "max_tokens", "model_context_window_exceeded":
+		return domain.Length
+	case "tool_use":
+		return domain.ToolCalls
+	case "refusal":
+		return domain.Filtered
+	}
+	return domain.Unknown
+}
+
+// readBlocks separates the answer's content. It is not ok if a block is
+// invalid or was not requested, since that cannot be passed on.
+func readBlocks(content []json.RawMessage) (texts []string, calls []domain.ToolCall, thinking, ok bool) {
+	for _, raw := range content {
+		var b struct {
+			block
+			ID    string          `json:"id"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(raw, &b) != nil {
+			return nil, nil, false, false
+		}
+		switch b.Type {
+		case "text":
+			texts = append(texts, b.Text)
+		case "thinking", "redacted_thinking":
+			thinking = true
+		case "tool_use":
+			if b.ID == "" || b.Name == "" {
+				return nil, nil, false, false
+			}
+			calls = append(calls, domain.ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
+		default:
+			return nil, nil, false, false
+		}
+	}
+	return texts, calls, thinking, true
 }
 
 // streamDecoder collects the content blocks, because signed thinking has to
@@ -330,28 +355,31 @@ type openBlock struct {
 	text, signature strings.Builder
 }
 
+type event struct {
+	Type    string                     `json:"type"`
+	Message response                   `json:"message"`
+	Block   map[string]json.RawMessage `json:"content_block"`
+	Delta   delta                      `json:"delta"`
+	Usage   json.RawMessage            `json:"usage"`
+	Error   struct {
+		Type string `json:"type"`
+	} `json:"error"`
+}
+
+type delta struct {
+	Text        string `json:"text"`
+	Thinking    string `json:"thinking"`
+	Signature   string `json:"signature"`
+	PartialJSON string `json:"partial_json"`
+	StopReason  string `json:"stop_reason"`
+}
+
 func (d *streamDecoder) next(data []byte) ([]domain.StreamEvent, error) {
 	malformed := upstream.Malformed(d.upstreamID)
 	if d.held += len(data); d.held > upstream.MaxHeld {
 		return nil, malformed
 	}
-	var e struct {
-		Type    string                     `json:"type"`
-		Message response                   `json:"message"`
-		Block   map[string]json.RawMessage `json:"content_block"`
-		Delta   struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			Thinking    string `json:"thinking"`
-			Signature   string `json:"signature"`
-			PartialJSON string `json:"partial_json"`
-			StopReason  string `json:"stop_reason"`
-		} `json:"delta"`
-		Usage json.RawMessage `json:"usage"`
-		Error struct {
-			Type string `json:"type"`
-		} `json:"error"`
-	}
+	var e event
 	if json.Unmarshal(data, &e) != nil {
 		return nil, malformed
 	}
@@ -366,16 +394,7 @@ func (d *streamDecoder) next(data []byte) ([]domain.StreamEvent, error) {
 	case "content_block_start":
 		return d.start(e.Block)
 	case "content_block_delta":
-		b := d.open
-		if b == nil {
-			return nil, malformed
-		}
-		b.signature.WriteString(e.Delta.Signature)
-		b.text.WriteString(e.Delta.Text + e.Delta.Thinking + e.Delta.PartialJSON)
-		if e.Delta.PartialJSON != "" {
-			return upstream.CallEvent(domain.ToolCallDelta{Index: d.calls - 1, Arguments: e.Delta.PartialJSON}), nil
-		}
-		return upstream.TextEvent(e.Delta.Text), nil
+		return d.extend(e.Delta)
 	case "content_block_stop":
 		return d.stop()
 	case "message_delta":
@@ -388,24 +407,42 @@ func (d *streamDecoder) next(data []byte) ([]domain.StreamEvent, error) {
 			return nil, malformed
 		}
 	case "message_stop":
-		// A call that was cut short can stay open, but never one to be run.
-		if d.open != nil && d.resp.StopReason == "tool_use" {
-			return nil, malformed
-		}
-		resp, err := decode(d.request, d.resp, d.upstreamID)
-		if err != nil {
-			return nil, err
-		}
-		if d.open != nil {
-			// The client has seen part of a block that the collected message
-			// lacks, so the two would disagree as history.
-			resp.Choices[0].Message.ProviderData = nil
-		}
-		return upstream.Finished(resp), nil
+		return d.finish()
 	case "error":
 		return nil, failure(e.Error.Type, d.upstreamID)
 	}
 	return nil, nil
+}
+
+// extend adds a fragment to the open block.
+func (d *streamDecoder) extend(f delta) ([]domain.StreamEvent, error) {
+	b := d.open
+	if b == nil {
+		return nil, upstream.Malformed(d.upstreamID)
+	}
+	b.signature.WriteString(f.Signature)
+	b.text.WriteString(f.Text + f.Thinking + f.PartialJSON)
+	if f.PartialJSON != "" {
+		return upstream.CallEvent(domain.ToolCallDelta{Index: d.calls - 1, Arguments: f.PartialJSON}), nil
+	}
+	return upstream.TextEvent(f.Text), nil
+}
+
+func (d *streamDecoder) finish() ([]domain.StreamEvent, error) {
+	// A call that was cut short can stay open, but never one to be run.
+	if d.open != nil && d.resp.StopReason == "tool_use" {
+		return nil, upstream.Malformed(d.upstreamID)
+	}
+	resp, err := decode(d.request, d.resp, d.upstreamID)
+	if err != nil {
+		return nil, err
+	}
+	if d.open != nil {
+		// The client has seen part of a block that the collected message
+		// lacks, so the two would disagree as history.
+		resp.Choices[0].Message.ProviderData = nil
+	}
+	return upstream.Finished(resp), nil
 }
 
 func (d *streamDecoder) start(fields map[string]json.RawMessage) ([]domain.StreamEvent, error) {

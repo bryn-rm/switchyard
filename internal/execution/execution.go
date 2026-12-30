@@ -179,7 +179,7 @@ func (a *attempt) fail(err error) error {
 		err = &domain.ProviderError{Kind: domain.Timeout}
 	}
 	outcome := domain.Outcome(err)
-	err, attrs := classify(err)
+	attrs, err := classify(err)
 	v := a.judge(err)
 	if limited {
 		v = slow
@@ -301,24 +301,22 @@ func ownProviderData(messages []domain.Message, provider string) []domain.Messag
 
 // classify replaces errors outside the provider contract with a generic
 // failure. Their text may hold credentials or prompts, so only the type is logged.
-func classify(err error) (error, []slog.Attr) {
+func classify(err error) ([]slog.Attr, error) {
+	attrs := []slog.Attr{slog.String("error_kind", domain.Outcome(err))}
 	var pe *domain.ProviderError
 	var re domain.RequestError
 	switch {
 	case errors.As(err, &pe):
-		attrs := []slog.Attr{slog.String("error_kind", string(pe.Kind)), slog.Bool("retryable", pe.Retryable)}
+		attrs = append(attrs, slog.Bool("retryable", pe.Retryable))
 		if pe.UpstreamID != "" {
 			attrs = append(attrs, slog.String("upstream_id", pe.UpstreamID))
 		}
-		return err, attrs
 	case errors.As(err, &re):
-		return err, []slog.Attr{slog.String("error_kind", "request"), slog.String("error", re.Error())}
-	case errors.Is(err, context.Canceled):
-		return err, []slog.Attr{slog.String("error_kind", "cancelled")}
-	case errors.Is(err, context.DeadlineExceeded):
-		return err, []slog.Attr{slog.String("error_kind", "deadline")}
+		attrs = append(attrs, slog.String("error", re.Error()))
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	default:
+		attrs = append(attrs, slog.String("error_type", fmt.Sprintf("%T", err)))
+		err = &domain.ProviderError{Kind: domain.UpstreamFailure}
 	}
-	return &domain.ProviderError{Kind: domain.UpstreamFailure}, []slog.Attr{
-		slog.String("error_kind", "unclassified"), slog.String("error_type", fmt.Sprintf("%T", err)),
-	}
+	return attrs, err
 }

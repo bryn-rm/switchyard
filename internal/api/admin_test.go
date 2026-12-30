@@ -201,6 +201,7 @@ func TestAdminRequests(t *testing.T) {
 		{"POST", "teams", `{"organization_id":"org_1"}`, 400, "", "invalid_request"},
 		{"POST", "projects", `{"team_id":"team_1","name":"a"}`, 400, "", "requests_per_minute"},
 		{"POST", "projects", `{"team_id":"team_1",` + limits + `}`, 400, "", "name must"},
+		{"POST", "projects", `{"team_id":"team_1"}`, 400, "", "name must"},
 		{"PATCH", "projects/proj_1", `{"requests_per_minute":5}`, 400, "", "tokens_per_minute"},
 		{"PATCH", "projects/proj_1", `{"requests_per_minute":1,"tokens_per_minute":1000000001,"concurrent_requests":1}`, 400, "", "invalid_request"},
 		{"POST", "keys", `{"project_id":"proj_1"}`, 400, "", "invalid_request"},

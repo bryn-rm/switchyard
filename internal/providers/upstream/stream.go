@@ -4,9 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
-	"net/http"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 )
@@ -170,50 +168,4 @@ func TextEvent(text string) []domain.StreamEvent {
 // CallEvent returns one tool call delta.
 func CallEvent(d domain.ToolCallDelta) []domain.StreamEvent {
 	return []domain.StreamEvent{{ToolCall: &d}}
-}
-
-// Object checks tool arguments for providers that take them as JSON objects.
-// Models can leave them empty for a tool without parameters.
-func Object(arguments string) (json.RawMessage, error) {
-	raw := bytes.TrimSpace([]byte(arguments))
-	if len(raw) == 0 {
-		return json.RawMessage("{}"), nil
-	}
-	if raw[0] != '{' || !json.Valid(raw) {
-		return nil, domain.ErrToolArguments
-	}
-	return raw, nil
-}
-
-// send makes the request and classifies any status but 200.
-func (c *Client) send(ctx context.Context, url string, in any, accept string) (*http.Response, string, error) {
-	body, err := json.Marshal(in)
-	if err != nil {
-		return nil, "", Malformed("")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, "", Malformed("")
-	}
-	for name, values := range c.Header {
-		req.Header[name] = values
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", accept)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, "", transportError(ctx, err, "")
-	}
-	id := printable(resp.Header.Get(c.RequestIDHeader))
-	if resp.StatusCode == http.StatusOK {
-		return resp, id, nil
-	}
-	defer resp.Body.Close()
-	// The status already says what failed, even if its body is cut short.
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
-	if ctx.Err() != nil {
-		return nil, id, ctx.Err()
-	}
-	return nil, id, c.classify(resp, data, id)
 }

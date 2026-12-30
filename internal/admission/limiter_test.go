@@ -33,7 +33,6 @@ func TestLimiterWithoutRedis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
 	c := domain.Caller{ProjectID: "p", Limits: domain.Limits{RequestsPerMinute: 1, TokensPerMinute: 1, ConcurrentRequests: 1}}
 	var over *domain.LimitError
 	if err := l.Acquire(t.Context(), c, "r", 1, time.Minute); err == nil || errors.As(err, &over) {
@@ -41,6 +40,11 @@ func TestLimiterWithoutRedis(t *testing.T) {
 	}
 	if err := l.Settle(t.Context(), c, "r", 0); err == nil {
 		t.Error("settled")
+	}
+	start := time.Now()
+	l.Close()
+	if waited := time.Since(start); waited > retryPauses[0]/2 {
+		t.Errorf("closing waited %v for a retry", waited)
 	}
 }
 
@@ -195,9 +199,9 @@ func TestIntegrationPermitExpires(t *testing.T) {
 	a, b, c := replicas(t, 1000, 1000, 2)
 	ctx := t.Context()
 	ok(t, a.Acquire(ctx, c, "long", 1, time.Minute))
-	ok(t, a.Acquire(ctx, c, "crashed", 1, 300*time.Millisecond)) // Must not shorten the other.
+	ok(t, a.Acquire(ctx, c, "crashed", 1, time.Second)) // Must not shorten the other.
 	over(t, b.Acquire(ctx, c, "next", 1, time.Minute), "concurrency")
-	time.Sleep(310 * time.Millisecond)
+	time.Sleep(time.Second + 10*time.Millisecond)
 	ok(t, b.Acquire(ctx, c, "next", 1, time.Minute))
 	over(t, b.Acquire(ctx, c, "another", 1, time.Minute), "concurrency")
 }
@@ -288,6 +292,7 @@ func (p *slowProxy) serve(ln net.Listener, target string) {
 					return
 				}
 				p.held.RLock() // Waits until the data may pass.
+				//lint:ignore SA2001 the lock is only a gate
 				p.held.RUnlock()
 				server.Write(buf[:n])
 				time.Sleep(time.Millisecond) // Lets the server read it before the connection ends.
@@ -327,6 +332,7 @@ func TestIntegrationLostCommands(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer l.Close()
+			l.pauses = []time.Duration{500 * time.Millisecond, 500 * time.Millisecond}
 
 			// Loads the scripts, so that one round trip is enough below.
 			warm := c
@@ -340,6 +346,7 @@ func TestIntegrationLostCommands(t *testing.T) {
 				t.Cleanup(cancel)
 				return ctx
 			}
+			start := time.Now()
 			if tc.settles {
 				ok(t, l.Acquire(t.Context(), c, "r", 5000, time.Minute))
 			}
@@ -363,18 +370,19 @@ func TestIntegrationLostCommands(t *testing.T) {
 				t.Fatalf("during the stall: %v", err)
 			}
 			if !tc.settles {
-				for start := time.Now(); direct.client.ZCard(t.Context(), keys(c)[1]).Val() != 1; time.Sleep(5 * time.Millisecond) {
-					if time.Since(start) > 900*time.Millisecond {
+				for begin := time.Now(); direct.client.ZCard(t.Context(), keys(c)[1]).Val() != 1; time.Sleep(5 * time.Millisecond) {
+					if time.Since(begin) > l.pauses[0] {
 						t.Fatal("the late command was not run")
 					}
 				}
 			}
-			time.Sleep(retryPauses[0] + 300*time.Millisecond)
+			l.retries.Wait()
 			if n := direct.client.ZCard(t.Context(), keys(c)[1]).Val(); n != 0 {
 				t.Errorf("%d permits held", n)
 			}
-			// About 150 tokens have been earned, and nothing was returned twice.
-			if n := level(t, direct, c, "tokens"); n > 6000-tc.used+300 || n < 6000-tc.used-300 {
+			// Only what was earned meanwhile is on top, so nothing was returned twice.
+			earned := 100 * time.Since(start).Seconds()
+			if n := level(t, direct, c, "tokens"); n > 6000-tc.used+earned+1 || n < 6000-tc.used-1 {
 				t.Errorf("%.0f tokens left, want about %.0f", n, 6000-tc.used)
 			}
 			if n := level(t, direct, c, "requests"); !tc.settles && n < 9.9 {

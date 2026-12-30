@@ -4,10 +4,20 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/bryn-rm/switchyard/internal/domain"
+)
+
+// Public error types, as OpenAI's SDKs know them.
+const (
+	invalidRequest = "invalid_request_error"
+	authentication = "authentication_error"
+	rateLimited    = "rate_limit_error"
+	requestError   = "request_error"
+	serverError    = "server_error"
 )
 
 func (x *exchange) error(status int, kind, code, message string) {
@@ -56,33 +66,37 @@ func (x *exchange) describe(err error) failure {
 	var le *domain.LimitError
 	switch {
 	case errors.Is(err, domain.ErrInvalidKey):
-		return failure{401, "authentication_error", "invalid_api_key", "Missing or incorrect API key."}
+		return failure{http.StatusUnauthorized, authentication, "invalid_api_key", "Missing or incorrect API key."}
 	case errors.As(err, &le):
-		return failure{429, "rate_limit_error", "project_limit_exceeded", limitMessage(le.Limit)}
+		return failure{http.StatusTooManyRequests, rateLimited, "project_limit_exceeded", limitMessage(le.Limit)}
 	case errors.Is(err, domain.ErrNotFound):
-		return failure{404, "invalid_request_error", "not_found", "The resource, or the parent it names, does not exist."}
+		return failure{http.StatusNotFound, invalidRequest, "not_found", "The resource, or the parent it names, does not exist."}
 	case errors.Is(err, domain.ErrConflict):
-		return failure{409, "invalid_request_error", "already_exists", "This name is already in use there."}
+		return failure{http.StatusConflict, invalidRequest, "already_exists", "This name is already in use there."}
 	case errors.Is(err, domain.ErrStateUnavailable):
 		x.internal = err
-		return failure{503, "server_error", "gateway_unavailable", "The gateway cannot check access or limits at the moment."}
+		return failure{http.StatusServiceUnavailable, serverError, "gateway_unavailable", "The gateway cannot check access or limits at the moment."}
 	case errors.Is(err, domain.ErrModelNotFound):
-		return failure{404, "invalid_request_error", "model_not_found", domain.ErrModelNotFound.Error()}
+		return failure{http.StatusNotFound, invalidRequest, "model_not_found", domain.ErrModelNotFound.Error()}
 	case errors.Is(err, domain.ErrUnsupported):
-		return failure{400, "invalid_request_error", "unsupported_feature", domain.ErrUnsupported.Error()}
+		return failure{http.StatusBadRequest, invalidRequest, "unsupported_feature", domain.ErrUnsupported.Error()}
 	case errors.Is(err, domain.ErrContextLength):
-		return failure{400, "invalid_request_error", "context_length_exceeded", domain.ErrContextLength.Error()}
+		return failure{http.StatusBadRequest, invalidRequest, "context_length_exceeded", domain.ErrContextLength.Error()}
 	case errors.As(err, &re):
-		return failure{400, "invalid_request_error", "invalid_request", re.Error()}
+		message := re.Error()
+		if re == domain.ErrLimits { // Clients know the limits by their JSON names.
+			message = "requests_per_minute, tokens_per_minute and concurrent_requests must be from 1 to 1000000000"
+		}
+		return failure{http.StatusBadRequest, invalidRequest, "invalid_request", message}
 	case errors.Is(err, context.Canceled):
-		return failure{408, "request_error", "request_cancelled", "Request cancelled."}
+		return failure{http.StatusRequestTimeout, requestError, "request_cancelled", "Request cancelled."}
 	case errors.Is(err, context.DeadlineExceeded):
-		return failure{504, "server_error", "timeout", "Request timed out."}
+		return failure{http.StatusGatewayTimeout, serverError, "timeout", "Request timed out."}
 	case errors.As(err, &pe):
 		return describeProvider(pe)
 	}
 	x.internal = err
-	return failure{500, "server_error", "internal_error", "Internal gateway error."}
+	return failure{http.StatusInternalServerError, serverError, "internal_error", "Internal gateway error."}
 }
 
 func limitMessage(limit string) string {
@@ -98,16 +112,16 @@ func limitMessage(limit string) string {
 func describeProvider(pe *domain.ProviderError) failure {
 	switch pe.Kind {
 	case domain.RateLimited:
-		return failure{429, "rate_limit_error", "rate_limit_exceeded", "Provider rate limit exceeded."}
+		return failure{http.StatusTooManyRequests, rateLimited, "rate_limit_exceeded", "Provider rate limit exceeded."}
 	case domain.Timeout:
-		return failure{504, "server_error", "timeout", "Provider timed out."}
+		return failure{http.StatusGatewayTimeout, serverError, "timeout", "Provider timed out."}
 	case domain.Unavailable:
-		return failure{503, "server_error", "provider_unavailable", "Provider unavailable."}
+		return failure{http.StatusServiceUnavailable, serverError, "provider_unavailable", "Provider unavailable."}
 	case domain.Rejected:
-		return failure{400, "invalid_request_error", "provider_rejected_request", "The provider rejected this request."}
+		return failure{http.StatusBadRequest, invalidRequest, "provider_rejected_request", "The provider rejected this request."}
 	}
 	// Rejected gateway credentials and exhausted accounts are the operator's
 	// problem. The attempt log has the kind, so the client sees only a generic
 	// failure.
-	return failure{502, "server_error", "upstream_error", "Provider request failed."}
+	return failure{http.StatusBadGateway, serverError, "upstream_error", "Provider request failed."}
 }

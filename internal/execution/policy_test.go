@@ -17,6 +17,7 @@ import (
 
 	"github.com/bryn-rm/switchyard/internal/domain"
 	"github.com/bryn-rm/switchyard/internal/providers"
+	"github.com/bryn-rm/switchyard/internal/wait"
 )
 
 // script answers calls to one model in turn. Its last step repeats.
@@ -63,7 +64,7 @@ func (p *scripted) next(r domain.Request) step {
 
 func (p *scripted) Complete(ctx context.Context, r domain.Request) (*domain.Response, error) {
 	s := p.next(r)
-	if err := wait(ctx, s.after); err != nil {
+	if err := wait.For(ctx, s.after); err != nil {
 		return nil, err
 	}
 	if s.err != nil {
@@ -96,7 +97,7 @@ func (s *scriptedStream) Next() (domain.StreamEvent, error) {
 	s.n++
 	switch {
 	case s.n == 1:
-		if err := wait(s.ctx, s.step.after); err != nil {
+		if err := wait.For(s.ctx, s.step.after); err != nil {
 			return domain.StreamEvent{}, err
 		}
 		if s.step.err != nil && !s.step.late {

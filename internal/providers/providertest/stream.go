@@ -3,7 +3,6 @@ package providertest
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"testing"
 	"time"
@@ -90,77 +89,79 @@ func answerTools(r *domain.Request, m domain.Message) {
 
 // RunStream checks the streaming provider contract.
 func RunStream(t *testing.T, fixture Fixture) {
-	for scenario, want := range map[Scenario]domain.FinishReason{Success: domain.Stop, Truncated: domain.Length} {
-		t.Run(string(scenario), func(t *testing.T) {
-			p, model := fixture(t, scenario)
-			r := Request(t, p, model)
-			if scenario == Truncated {
-				one := 1
-				r.MaxTokens = &one
-			}
-			s, err := p.Stream(t.Context(), r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m, finish, err := Collect(t, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if finish.Reason != want || finish.Usage.Source == domain.UsageUnknown || scenario == Success && len(m.Content) == 0 {
-				t.Errorf("message %+v, finish %+v", m, finish)
-			}
-			if d := finish.ProviderData; d != nil && (d.Provider != p.ID() || !json.Valid(d.Data)) {
-				t.Errorf("provider data: %+v", d)
-			}
-			if _, err := s.Next(); err != io.EOF {
-				t.Errorf("after the end: %v", err)
-			}
-		})
+	for scenario, want := range answers {
+		t.Run(string(scenario), func(t *testing.T) { testStream(t, fixture, scenario, want) })
 	}
-
-	t.Run(string(CallsTools), func(t *testing.T) {
-		p, model := fixture(t, CallsTools)
-		r := ToolRequest(t, p, model)
-		for _, step := range []string{"calling", "returning the results"} {
-			s, err := p.Stream(t.Context(), r)
-			if err != nil {
-				t.Fatalf("%s: %v", step, err)
-			}
-			m, finish, err := Collect(t, s)
-			if err != nil {
-				t.Fatalf("%s: %v", step, err)
-			}
-			if step == "calling" {
-				checkToolCalls(t, m, finish.Reason)
-				answerTools(&r, m)
-			}
-		}
-	})
-
-	broken := map[Scenario]domain.ProviderError{CutShort: {Kind: domain.Unavailable, Retryable: true}}
+	t.Run(string(CallsTools), func(t *testing.T) { testStreamedCalls(t, fixture) })
 	for scenario, want := range failures {
-		broken[scenario] = want
+		t.Run(string(scenario), func(t *testing.T) { testBrokenStream(t, fixture, scenario, want) })
 	}
-	for scenario, want := range broken {
-		t.Run(string(scenario), func(t *testing.T) {
-			p, model := fixture(t, scenario)
-			s, err := p.Stream(t.Context(), Request(t, p, model))
-			var finish *domain.Finish
-			if err == nil {
-				_, finish, err = Collect(t, s)
-			}
-			var got *domain.ProviderError
-			if finish != nil || !errors.As(err, &got) {
-				t.Fatalf("got %+v, %v", finish, err)
-			}
-			if got.Kind != want.Kind || got.Retryable != want.Retryable || got.RetryAfter != want.RetryAfter {
-				t.Errorf("got %+v, want %+v", *got, want)
-			}
-		})
-	}
+	t.Run(string(CutShort), func(t *testing.T) {
+		testBrokenStream(t, fixture, CutShort, domain.ProviderError{Kind: domain.Unavailable, Retryable: true})
+	})
+	testStreamEnds(t, fixture)
+}
 
-	// The fixture server waits for open requests, so these also show that the
-	// adapter stops the upstream work.
+func testStream(t *testing.T, fixture Fixture, scenario Scenario, want domain.FinishReason) {
+	p, model := fixture(t, scenario)
+	r := Request(t, p, model)
+	if scenario == Truncated {
+		one := 1
+		r.MaxTokens = &one
+	}
+	s, err := p.Stream(t.Context(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, finish, err := Collect(t, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finish.Reason != want || finish.Usage.Source == domain.UsageUnknown || scenario == Success && len(m.Content) == 0 {
+		t.Errorf("message %+v, finish %+v", m, finish)
+	}
+	if d := finish.ProviderData; d != nil && (d.Provider != p.ID() || !json.Valid(d.Data)) {
+		t.Errorf("provider data: %+v", d)
+	}
+	if _, err := s.Next(); err != io.EOF {
+		t.Errorf("after the end: %v", err)
+	}
+}
+
+func testStreamedCalls(t *testing.T, fixture Fixture) {
+	p, model := fixture(t, CallsTools)
+	r := ToolRequest(t, p, model)
+	for _, step := range []string{"calling", "returning the results"} {
+		s, err := p.Stream(t.Context(), r)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		m, finish, err := Collect(t, s)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if step == "calling" {
+			checkToolCalls(t, m, finish.Reason)
+			answerTools(&r, m)
+		}
+	}
+}
+
+func testBrokenStream(t *testing.T, fixture Fixture, scenario Scenario, want domain.ProviderError) {
+	p, model := fixture(t, scenario)
+	s, err := p.Stream(t.Context(), Request(t, p, model))
+	if err == nil {
+		var finish *domain.Finish
+		if _, finish, err = Collect(t, s); finish != nil {
+			t.Errorf("finished as well: %+v", finish)
+		}
+	}
+	checkFailure(t, err, want)
+}
+
+// testStreamEnds stops reading early. The fixture server waits for open
+// requests, so this also shows that the adapter stops the upstream work.
+func testStreamEnds(t *testing.T, fixture Fixture) {
 	for name, want := range map[string]error{"cancelled between events": context.Canceled, "deadline between events": context.DeadlineExceeded, "closed early": nil} {
 		t.Run(name, func(t *testing.T) {
 			p, model := fixture(t, Hang)
@@ -183,16 +184,7 @@ func RunStream(t *testing.T, fixture Fixture) {
 			if want == context.Canceled {
 				time.AfterFunc(20*time.Millisecond, cancel)
 			}
-			done := make(chan error, 1)
-			go func() { _, err := s.Next(); done <- err }()
-			select {
-			case err := <-done:
-				if !errors.Is(err, want) {
-					t.Errorf("got %v, want %v", err, want)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("stream ignored its context")
-			}
+			checkStops(t, want, func() error { _, err := s.Next(); return err })
 		})
 	}
 }
